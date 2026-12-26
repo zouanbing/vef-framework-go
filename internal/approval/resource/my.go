@@ -7,6 +7,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/approval/my"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/query"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/page"
 	"github.com/coldsmirk/vef-framework-go/result"
@@ -20,17 +21,27 @@ type MyResource struct {
 
 	bus                cqrs.Bus
 	departmentResolver approval.PrincipalDepartmentResolver
+	tenantResolver     approval.PrincipalTenantResolver
+	formGlobals        *service.FormGlobalsService
 }
 
 // NewMyResource creates a new self-service resource.
-func NewMyResource(bus cqrs.Bus, departmentResolver approval.PrincipalDepartmentResolver) api.Resource {
+func NewMyResource(
+	bus cqrs.Bus,
+	departmentResolver approval.PrincipalDepartmentResolver,
+	tenantResolver approval.PrincipalTenantResolver,
+	formGlobals *service.FormGlobalsService,
+) api.Resource {
 	return &MyResource{
 		bus:                bus,
 		departmentResolver: departmentResolver,
+		tenantResolver:     tenantResolver,
+		formGlobals:        formGlobals,
 		Resource: api.NewRPCResource(
 			"approval/my",
 			api.WithOperations(
 				api.OperationSpec{Action: "find_available_flows"},
+				api.OperationSpec{Action: "plan_void"},
 				api.OperationSpec{Action: "get_start_form"},
 				api.OperationSpec{Action: "find_initiated"},
 				api.OperationSpec{Action: "find_pending_tasks"},
@@ -47,26 +58,31 @@ func NewMyResource(bus cqrs.Bus, departmentResolver approval.PrincipalDepartment
 type FindAvailableFlowsParams struct {
 	api.P
 
-	TenantID *string           `json:"tenantId"`
 	Keyword  *string           `json:"keyword"`
 	Labels   map[string]string `json:"labels"`
 	Page     int               `json:"page"`
 	PageSize int               `json:"pageSize"`
 }
 
-// FindAvailableFlows queries flows the current user is allowed to initiate.
+// FindAvailableFlows queries the flows the current user may initiate in the
+// tenant the user acts in: its own flows plus the shared ones.
 func (r *MyResource) FindAvailableFlows(ctx fiber.Ctx, principal *security.Principal, params FindAvailableFlowsParams) error {
 	departmentID, _, err := r.departmentResolver.Resolve(ctx.Context(), principal)
 	if err != nil {
 		return err
 	}
 
+	caller, err := resolveCaller(ctx.Context(), r.tenantResolver, principal)
+	if err != nil {
+		return err
+	}
+
 	res, err := cqrs.Send[query.FindAvailableFlowsQuery, *page.Page[my.AvailableFlow]](ctx.Context(), r.bus, query.FindAvailableFlowsQuery{
 		UserID:                principal.ID,
-		TenantID:              params.TenantID,
 		ApplicantDepartmentID: departmentID,
 		Keyword:               params.Keyword,
 		Labels:                params.Labels,
+		Caller:                caller,
 		Page:                  params.Page,
 		Size:                  params.PageSize,
 	})
@@ -81,25 +97,31 @@ func (r *MyResource) FindAvailableFlows(ctx fiber.Ctx, principal *security.Princ
 type GetStartFormParams struct {
 	api.P
 
-	TenantID string `json:"tenantId" validate:"required"`
 	FlowCode string `json:"flowCode" validate:"required"`
 }
 
 // GetStartForm loads the published form document for initiating a flow,
-// gated exactly like starting the instance.
+// gated exactly like starting the instance. The applicant snapshot, the
+// tenant, and the form-visible globals are resolved the way Start resolves
+// them, so the form is evaluated against what the instance will record.
 func (r *MyResource) GetStartForm(ctx fiber.Ctx, principal *security.Principal, params GetStartFormParams) error {
-	departmentID, _, err := r.departmentResolver.Resolve(ctx.Context(), principal)
+	actor, err := resolveActor(ctx.Context(), r.departmentResolver, r.tenantResolver, principal)
 	if err != nil {
 		return err
 	}
 
 	form, err := cqrs.Send[query.GetStartFormQuery, *my.StartForm](ctx.Context(), r.bus, query.GetStartFormQuery{
-		TenantID:              params.TenantID,
-		FlowCode:              params.FlowCode,
-		UserID:                principal.ID,
-		ApplicantDepartmentID: departmentID,
+		FlowCode:  params.FlowCode,
+		Applicant: actor.Operator,
+		Caller:    actor.Caller,
 	})
 	if err != nil {
+		return err
+	}
+
+	// Resolved only past the gate: a caller who may not start the flow never
+	// reaches the host resolver.
+	if form.Globals, err = r.formGlobals.Resolve(ctx.Context(), principal, form.FlowCode); err != nil {
 		return err
 	}
 
@@ -110,7 +132,6 @@ func (r *MyResource) GetStartForm(ctx fiber.Ctx, principal *security.Principal, 
 type FindInitiatedParams struct {
 	api.P
 
-	TenantID *string                  `json:"tenantId"`
 	Status   *approval.InstanceStatus `json:"status"`
 	Keyword  *string                  `json:"keyword"`
 	Page     int                      `json:"page"`
@@ -120,12 +141,11 @@ type FindInitiatedParams struct {
 // FindInitiated queries instances initiated by the current user.
 func (r *MyResource) FindInitiated(ctx fiber.Ctx, principal *security.Principal, params FindInitiatedParams) error {
 	res, err := cqrs.Send[query.FindMyInitiatedQuery, *page.Page[my.InitiatedInstance]](ctx.Context(), r.bus, query.FindMyInitiatedQuery{
-		UserID:   principal.ID,
-		TenantID: params.TenantID,
-		Status:   params.Status,
-		Keyword:  params.Keyword,
-		Page:     params.Page,
-		Size:     params.PageSize,
+		UserID:  principal.ID,
+		Status:  params.Status,
+		Keyword: params.Keyword,
+		Page:    params.Page,
+		Size:    params.PageSize,
 	})
 	if err != nil {
 		return err
@@ -139,7 +159,6 @@ func (r *MyResource) FindInitiated(ctx fiber.Ctx, principal *security.Principal,
 type FindPendingTasksParams struct {
 	api.P
 
-	TenantID      *string         `json:"tenantId"`
 	Keyword       *string         `json:"keyword"`
 	ApplicantID   *string         `json:"applicantId"`
 	ApplicantName *string         `json:"applicantName"`
@@ -155,7 +174,6 @@ type FindPendingTasksParams struct {
 func (r *MyResource) FindPendingTasks(ctx fiber.Ctx, principal *security.Principal, params FindPendingTasksParams) error {
 	res, err := cqrs.Send[query.FindMyPendingTasksQuery, *page.Page[my.PendingTask]](ctx.Context(), r.bus, query.FindMyPendingTasksQuery{
 		UserID:        principal.ID,
-		TenantID:      params.TenantID,
 		Keyword:       params.Keyword,
 		ApplicantID:   params.ApplicantID,
 		ApplicantName: params.ApplicantName,
@@ -178,7 +196,6 @@ func (r *MyResource) FindPendingTasks(ctx fiber.Ctx, principal *security.Princip
 type FindCompletedTasksParams struct {
 	api.P
 
-	TenantID       *string                  `json:"tenantId"`
 	Keyword        *string                  `json:"keyword"`
 	ApplicantID    *string                  `json:"applicantId"`
 	ApplicantName  *string                  `json:"applicantName"`
@@ -195,7 +212,6 @@ type FindCompletedTasksParams struct {
 func (r *MyResource) FindCompletedTasks(ctx fiber.Ctx, principal *security.Principal, params FindCompletedTasksParams) error {
 	res, err := cqrs.Send[query.FindMyCompletedTasksQuery, *page.Page[my.CompletedTask]](ctx.Context(), r.bus, query.FindMyCompletedTasksQuery{
 		UserID:         principal.ID,
-		TenantID:       params.TenantID,
 		Keyword:        params.Keyword,
 		ApplicantID:    params.ApplicantID,
 		ApplicantName:  params.ApplicantName,
@@ -218,20 +234,18 @@ func (r *MyResource) FindCompletedTasks(ctx fiber.Ctx, principal *security.Princ
 type FindCCRecordsParams struct {
 	api.P
 
-	TenantID *string `json:"tenantId"`
-	IsRead   *bool   `json:"isRead"`
-	Page     int     `json:"page"`
-	PageSize int     `json:"pageSize"`
+	IsRead   *bool `json:"isRead"`
+	Page     int   `json:"page"`
+	PageSize int   `json:"pageSize"`
 }
 
 // FindCCRecords queries CC records addressed to the current user.
 func (r *MyResource) FindCCRecords(ctx fiber.Ctx, principal *security.Principal, params FindCCRecordsParams) error {
 	res, err := cqrs.Send[query.FindMyCCRecordsQuery, *page.Page[my.CCRecord]](ctx.Context(), r.bus, query.FindMyCCRecordsQuery{
-		UserID:   principal.ID,
-		TenantID: params.TenantID,
-		IsRead:   params.IsRead,
-		Page:     params.Page,
-		Size:     params.PageSize,
+		UserID: principal.ID,
+		IsRead: params.IsRead,
+		Page:   params.Page,
+		Size:   params.PageSize,
 	})
 	if err != nil {
 		return err
@@ -240,18 +254,10 @@ func (r *MyResource) FindCCRecords(ctx fiber.Ctx, principal *security.Principal,
 	return result.Ok(res).Response(ctx)
 }
 
-// GetPendingCountsParams contains the parameters for querying pending counts.
-type GetPendingCountsParams struct {
-	api.P
-
-	TenantID *string `json:"tenantId"`
-}
-
 // GetPendingCounts retrieves pending task and unread CC counts for the current user.
-func (r *MyResource) GetPendingCounts(ctx fiber.Ctx, principal *security.Principal, params GetPendingCountsParams) error {
+func (r *MyResource) GetPendingCounts(ctx fiber.Ctx, principal *security.Principal) error {
 	res, err := cqrs.Send[query.GetMyPendingCountsQuery, *my.PendingCounts](ctx.Context(), r.bus, query.GetMyPendingCountsQuery{
-		UserID:   principal.ID,
-		TenantID: params.TenantID,
+		UserID: principal.ID,
 	})
 	if err != nil {
 		return err
@@ -269,9 +275,14 @@ type GetInstanceDetailParams struct {
 
 // GetInstanceDetail retrieves instance detail with access control for the current user.
 func (r *MyResource) GetInstanceDetail(ctx fiber.Ctx, principal *security.Principal, params GetInstanceDetailParams) error {
+	actor, err := resolveActor(ctx.Context(), r.departmentResolver, r.tenantResolver, principal)
+	if err != nil {
+		return err
+	}
+
 	detail, err := cqrs.Send[query.GetMyInstanceDetailQuery, *my.InstanceDetail](ctx.Context(), r.bus, query.GetMyInstanceDetailQuery{
 		InstanceID: params.InstanceID,
-		UserID:     principal.ID,
+		Viewer:     actor.Operator, Caller: actor.Caller,
 	})
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 
 	"github.com/coldsmirk/vef-framework-go/api"
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/config"
 	iapproval "github.com/coldsmirk/vef-framework-go/internal/approval"
 	"github.com/coldsmirk/vef-framework-go/internal/apptest"
 	"github.com/coldsmirk/vef-framework-go/internal/testx"
@@ -42,7 +43,9 @@ func (s *PermissionEnforcementResourceTestSuite) SetupSuite() {
 
 	s.SetupApp(
 		fx.Replace(
-			pgContainer.DataSource,
+			&config.DataSourcesConfig{Map: map[string]config.DataSourceConfig{
+				config.PrimaryDataSourceName: *pgContainer.DataSource,
+			}},
 			&security.JWTConfig{
 				Secret:   security.DefaultJWTSecret,
 				Audience: "test_app",
@@ -82,11 +85,11 @@ func (s *PermissionEnforcementResourceTestSuite) TestFlowCreateShouldReturn403()
 		Action:   "create",
 		Version:  "v1",
 		Params: map[string]any{
-			"tenantId":               "default",
-			"code":                   "perm-flow",
-			"name":                   "Permission Flow",
-			"categoryId":             "some-category-id",
-			"bindingMode":            "standalone",
+			"tenantId":   "default",
+			"code":       "perm-flow",
+			"name":       "Permission Flow",
+			"categoryId": "some-category-id",
+
 			"isAllInitiationAllowed": true,
 			"instanceTitleTemplate":  "Test",
 		},

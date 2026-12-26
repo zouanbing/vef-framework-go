@@ -4,22 +4,21 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strings"
+	"maps"
 	"text/template"
 	"unicode/utf8"
 
-	"github.com/samber/lo"
-
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/contextx"
+	"github.com/coldsmirk/vef-framework-go/id"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/behavior"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/binding"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/engine"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/storage"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/orm"
-	"github.com/coldsmirk/vef-framework-go/result"
 )
 
 // StartInstanceCmd starts a new approval flow instance.
@@ -34,30 +33,30 @@ type StartInstanceHandler struct {
 	engine              *engine.FlowEngine
 	instanceNoGenerator approval.InstanceNoGenerator
 	validationSvc       *service.ValidationService
-	refProvider         approval.BusinessRefProvider
+	businessRegistry    *business.Registry
 	bindingProjector    *binding.Projector
-	formStorage         *storage.Dispatcher
+	formStorage         *storage.Projector
 }
 
 // NewStartInstanceHandler creates a new StartInstanceHandler. formStorage
-// projects the submitted form data into the version's physical table when its
-// StorageMode is StorageTable; it may be nil in test fixtures that do not
-// exercise table-mode storage.
+// projects the submitted form data into the flow's projection tables when it
+// has them; it may be nil in test fixtures that do not exercise table-mode
+// storage.
 func NewStartInstanceHandler(
 	db orm.DB,
 	engine *engine.FlowEngine,
 	instanceNoGenerator approval.InstanceNoGenerator,
 	validationSvc *service.ValidationService,
-	refProvider approval.BusinessRefProvider,
+	businessRegistry *business.Registry,
 	bindingProjector *binding.Projector,
-	formStorage *storage.Dispatcher,
+	formStorage *storage.Projector,
 ) *StartInstanceHandler {
 	return &StartInstanceHandler{
 		db:                  db,
 		engine:              engine,
 		instanceNoGenerator: instanceNoGenerator,
 		validationSvc:       validationSvc,
-		refProvider:         refProvider,
+		businessRegistry:    businessRegistry,
 		bindingProjector:    bindingProjector,
 		formStorage:         formStorage,
 	}
@@ -66,68 +65,107 @@ func NewStartInstanceHandler(
 func (h *StartInstanceHandler) Handle(ctx context.Context, cmd StartInstanceCmd) (*approval.Instance, error) {
 	db := contextx.DB(ctx, h.db)
 
-	var (
-		tenantID = lo.CoalesceOrEmpty(cmd.TenantID, approval.DefaultTenantID)
-		flow     approval.Flow
-	)
-
-	if err := db.NewSelect().
-		Model(&flow).
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("tenant_id", tenantID).
-				Equals("code", cmd.FlowCode)
-		}).
-		Scan(ctx); err != nil {
-		if result.IsRecordNotFound(err) {
-			return nil, approval.ErrFlowNotFound
-		}
-
-		return nil, fmt.Errorf("load flow: %w", err)
-	}
-
-	// Tenant guard: cmd.TenantID is client-supplied, so the caller must own
-	// or supervise that tenant. Return FlowNotFound (rather than
-	// CrossTenantAccess) so a probing caller cannot distinguish "no such
-	// flow in your tenant" from "exists but belongs to another tenant".
-	if !cmd.Caller.Allows(flow.TenantID) {
+	// Tenant guard: cmd.TenantID is client-supplied, so it only counts for a
+	// privileged caller; everyone else starts in their own tenant. A caller
+	// without one sees FlowNotFound (rather than CrossTenantAccess), the same
+	// answer a missing flow gets, so probing reveals nothing.
+	tenantID, err := cmd.Caller.ResolveWriteTenant(cmd.TenantID)
+	if err != nil {
 		return nil, approval.ErrFlowNotFound
 	}
 
-	if !flow.IsActive {
-		return nil, approval.ErrFlowNotActive
-	}
+	var key *submissionKey
+	if cmd.IdempotencyKey != "" {
+		var submission rpcSubmission
 
-	if !flow.IsAllInitiationAllowed {
-		allowed, err := h.validationSvc.CheckInitiationPermission(ctx, db, &flow, cmd.Applicant)
+		ctx, submission = takeRPCSubmission(ctx, cmd.FormData)
+
+		key, err = newSubmissionKey(
+			cmd.IdempotencyKey,
+			"start",
+			submissionRequest{ApplicantID: cmd.Applicant.ID, FlowCode: cmd.FlowCode, BusinessRef: cmd.BusinessRef, FormData: submission.form},
+		)
 		if err != nil {
-			return nil, fmt.Errorf("check initiation permission: %w", err)
+			return nil, err
 		}
 
-		if !allowed {
-			return nil, approval.ErrNotAllowedInitiate
+		key.TenantID = tenantID
+
+		fresh, err := key.reserve(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+
+		if !fresh {
+			instanceID, err := key.replay(ctx, db)
+			if err != nil {
+				return nil, err
+			}
+
+			inst := &approval.Instance{ID: instanceID}
+			if err = db.NewSelect().Model(inst).WherePK().ForShare().Scan(ctx); err != nil {
+				return nil, fmt.Errorf("load replayed instance: %w", err)
+			}
+
+			return inst, nil
+		}
+
+		if submission.resolveGlobals != nil {
+			cmd.Globals, err = submission.resolveGlobals(ctx)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	var version approval.FlowVersion
-	if err := db.NewSelect().
-		Model(&version).
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("flow_id", flow.ID).
-				Equals("status", approval.VersionPublished)
-		}).
-		Scan(ctx); err != nil {
-		if result.IsRecordNotFound(err) {
-			return nil, approval.ErrNoPublishedVersion
-		}
-
-		return nil, fmt.Errorf("load published version: %w", err)
-	}
-
-	if err := h.validationSvc.ValidateFormData(version.FormFields, cmd.FormData); err != nil {
+	start, err := h.validationSvc.LoadInitiableFlow(ctx, db, tenantID, cmd.FlowCode, cmd.Applicant)
+	if err != nil {
 		return nil, err
 	}
 
-	instanceNo, err := h.instanceNoGenerator.Generate(ctx, cmd.FlowCode)
+	flow, version := start.Flow, start.Version
+
+	instanceID := id.Generate()
+
+	var permissions map[string]approval.Permission
+
+	if version.BusinessKind != nil {
+		submission, err := h.businessRegistry.Submit(
+			ctx,
+			db,
+			&approval.SubmissionContext{
+				InstanceID:  instanceID,
+				Flow:        flow,
+				Version:     version,
+				TenantID:    tenantID,
+				Applicant:   cmd.Applicant,
+				BusinessRef: cmd.BusinessRef,
+				FormData:    cmd.FormData,
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		cmd.FormData = submission.FormData
+		cmd.BusinessRef = &submission.BusinessRef
+	} else if version.BusinessBinding != nil {
+		return nil, approval.ErrBusinessKindRequired
+	} else {
+		permissions, err = service.LoadStartFieldPermissions(ctx, db, version)
+		if err != nil {
+			return nil, err
+		}
+
+		cmd.FormData = service.MergeSubmission(version.FormFields, permissions, nil, cmd.FormData)
+	}
+
+	cmd.FormData = service.NormalizeFormData(version.FormFields, cmd.FormData)
+	if err := h.validationSvc.ValidateFormData(ctx, version.FormFields, permissions, cmd.FormData); err != nil {
+		return nil, err
+	}
+
+	instanceNo, err := h.instanceNoGenerator.Generate(ctx, tenantID, flow.Code)
 	if err != nil {
 		return nil, fmt.Errorf("generate instance number: %w", err)
 	}
@@ -138,7 +176,7 @@ func (h *StartInstanceHandler) Handle(ctx context.Context, cmd StartInstanceCmd)
 			"flowName":      flow.Name,
 			"flowCode":      flow.Code,
 			"instanceNo":    instanceNo,
-			"formData":      cmd.FormData,
+			"formData":      titleFormData(version.FormFields, cmd.FormData),
 			"applicantId":   cmd.Applicant.ID,
 			"applicantName": cmd.Applicant.Name,
 			"flow": map[string]any{
@@ -155,8 +193,12 @@ func (h *StartInstanceHandler) Handle(ctx context.Context, cmd StartInstanceCmd)
 		return nil, fmt.Errorf("render instance title: %w", err)
 	}
 
+	// The instance runs in the starting tenant: for a shared flow that is the
+	// applicant's tenant, never the one owning the flow, so everything the
+	// instance produces stays inside the tenant the work is done in.
 	instance := &approval.Instance{
-		TenantID:                flow.TenantID,
+		ID: instanceID, BusinessKind: version.BusinessKind,
+		TenantID:                tenantID,
 		FlowID:                  flow.ID,
 		FlowCode:                flow.Code,
 		FlowVersionID:           version.ID,
@@ -181,39 +223,16 @@ func (h *StartInstanceHandler) Handle(ctx context.Context, cmd StartInstanceCmd)
 	// Resolve and claim the version-pinned business binding. The mutable flow
 	// may already carry configuration for a later version; existing published
 	// versions deliberately keep the snapshot captured at deploy.
-	if version.BusinessBinding != nil {
-		bindingFlow := flow
-		bindingFlow.BindingMode = approval.BindingBusiness
-		bindingFlow.BusinessBinding = version.BusinessBinding
-
-		businessRef, err := h.refProvider.OnInstanceCreated(ctx, db, &bindingFlow, instance)
-		if err != nil {
-			return nil, fmt.Errorf("business binding on create: %w", err)
-		}
-
-		trimmed := strings.TrimSpace(businessRef)
-		if trimmed != "" && (instance.BusinessRef == nil || strings.TrimSpace(*instance.BusinessRef) == "") {
-			instance.BusinessRef = &trimmed
-			if _, err := db.NewUpdate().
-				Model(instance).
-				Select("business_ref").
-				WherePK().
-				Exec(ctx); err != nil {
-				return nil, fmt.Errorf("persist business_ref: %w", err)
-			}
-		}
-
-		if h.bindingProjector != nil {
-			if err := h.bindingProjector.Bind(ctx, db, &bindingFlow, &version, instance); err != nil {
-				return nil, fmt.Errorf("bind business projection on start: %w", err)
-			}
+	if version.BusinessBinding != nil && h.bindingProjector != nil {
+		if err := h.bindingProjector.Bind(ctx, db, version, instance); err != nil {
+			return nil, fmt.Errorf("bind business projection on start: %w", err)
 		}
 	}
 
-	// Project the form data into the version's physical table when the version
-	// uses StorageTable. The instance row (with form_data) is already persisted,
-	// so JSON mode is a no-op; table mode inserts the structured projection row
-	// inside this same transaction, so a projection failure rolls the start back.
+	// Project the form data into the flow's projection tables when it has them.
+	// The instance row (with form_data) is already persisted, so a flow without
+	// tables is a no-op; otherwise the rows are written inside this same
+	// transaction, so a projection failure rolls the start back.
 	if h.formStorage != nil {
 		if err := h.formStorage.SyncInstanceProjection(ctx, db, instance); err != nil {
 			return nil, fmt.Errorf("sync form projection: %w", err)
@@ -240,8 +259,14 @@ func (h *StartInstanceHandler) Handle(ctx context.Context, cmd StartInstanceCmd)
 		approval.NewInstanceCreatedEvent(instance),
 	)
 
-	if err := h.engine.StartProcess(ctx, db, instance); err != nil {
+	if err := h.engine.EnterInstance(ctx, db, h.businessRegistry, instance, version, false); err != nil {
 		return nil, fmt.Errorf("start process: %w", err)
+	}
+
+	if key != nil {
+		if err := key.link(ctx, db, instance.ID); err != nil {
+			return nil, err
+		}
 	}
 
 	return instance, nil
@@ -285,6 +310,24 @@ func renderInstanceTitle(titleTemplate string, data map[string]any) (string, err
 	}
 
 	return truncateRunes(buf.String(), instanceTitleMaxRunes), nil
+}
+
+// titleFormData returns the form data a title template reads, with an empty
+// string for every field that holds no value, such as one its linkage hid. A
+// template prints a missing key or a nil as "<no value>".
+func titleFormData(fields []approval.FormFieldDefinition, formData map[string]any) map[string]any {
+	filled := maps.Clone(formData)
+	if filled == nil {
+		filled = make(map[string]any, len(fields))
+	}
+
+	for _, field := range fields {
+		if filled[field.Key] == nil {
+			filled[field.Key] = ""
+		}
+	}
+
+	return filled
 }
 
 // truncateRunes returns s limited to at most maxRunes runes, counting

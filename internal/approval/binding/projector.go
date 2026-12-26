@@ -43,7 +43,6 @@ func NewProjector(
 func (p *Projector) Bind(
 	ctx context.Context,
 	db orm.DB,
-	flow *approval.Flow,
 	version *approval.FlowVersion,
 	instance *approval.Instance,
 ) error {
@@ -51,7 +50,7 @@ func (p *Projector) Bind(
 		return nil
 	}
 
-	binding, err := NormalizeConfig(approval.BindingBusiness, version.BusinessBinding)
+	binding, err := NormalizeConfig(version.BusinessBinding)
 	if err != nil {
 		return fmt.Errorf("%w: flow version %q: %w", ErrBindingMisconfigured, version.ID, err)
 	}
@@ -60,11 +59,7 @@ func (p *Projector) Bind(
 		return approval.ErrBusinessRefRequired
 	}
 
-	resolvedFlow := *flow
-	resolvedFlow.BindingMode = approval.BindingBusiness
-	resolvedFlow.BusinessBinding = binding
-
-	recordKey, err := p.resolver.ResolveRecordKey(ctx, &resolvedFlow, *instance.BusinessRef)
+	recordKey, err := p.resolver.ResolveRecordKey(ctx, binding, instance)
 	if err != nil {
 		if errors.Is(err, ErrInvalidBusinessRef) {
 			return approval.ErrInvalidBusinessRef

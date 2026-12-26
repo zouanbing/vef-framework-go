@@ -10,6 +10,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/internal/approval/engine"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
 	"github.com/coldsmirk/vef-framework-go/internal/testx"
+	"github.com/coldsmirk/vef-framework-go/timex"
 )
 
 func init() {
@@ -162,6 +163,24 @@ func (s *ApprovalProcessorTestSuite) TestProcessEmptyAssignee() {
 
 		tasks := s.QueryTasks(s.T(), instance.ID)
 		s.Assert().Empty(tasks, "Should not create any tasks")
+	})
+
+	s.Run("AutoReject", func() {
+		defer s.CleanTransientData(s.T())
+
+		instance := s.NewInstance(s.T(), "applicant-1")
+
+		pc := s.NewProcessContext(s.T(), instance, s.NewNode(func(n *approval.FlowNode) {
+			n.EmptyAssigneeAction = approval.EmptyAssigneeAutoReject
+		}))
+
+		result, err := s.processor.Process(s.Ctx, pc)
+		s.Require().NoError(err, "Should process without error")
+		s.Assert().Equal(engine.NodeActionComplete, result.Action, "Should complete the instance when no assignees and EmptyAssigneeAutoReject")
+		s.Require().NotNil(result.FinalStatus, "Completing should name the final status")
+		s.Assert().Equal(approval.InstanceRejected, *result.FinalStatus, "Should reject the instance")
+
+		s.Assert().Empty(s.QueryTasks(s.T(), instance.ID), "Should not create any tasks")
 	})
 
 	s.Run("TransferApplicant", func() {
@@ -457,6 +476,24 @@ func (s *ApprovalProcessorTestSuite) TestProcessSameApplicantMixed() {
 		s.Assert().Equal(engine.NodeActionContinue, result.Action, "Emptied seat set should consult EmptyAssigneeAction")
 
 		s.Assert().Empty(s.QueryTasks(s.T(), instance.ID), "Recusal into auto-pass should create no tasks")
+	})
+
+	s.Run("ExcludeSoleSeatIntoAutoReject", func() {
+		defer s.CleanTransientData(s.T())
+
+		instance := s.NewInstance(s.T(), "user-1")
+		s.InsertAssigneeConfig(s.T(), []string{"user-1"})
+
+		pc := s.NewProcessContext(s.T(), instance, s.NewNode(func(n *approval.FlowNode) {
+			n.SameApplicantAction = approval.SameApplicantExclude
+			n.EmptyAssigneeAction = approval.EmptyAssigneeAutoReject
+		}))
+
+		result, err := s.processor.Process(s.Ctx, pc)
+		s.Require().NoError(err, "Should process without error")
+		s.Assert().Equal(engine.NodeActionComplete, result.Action, "A recused sole approver leaves nobody to decide")
+		s.Require().NotNil(result.FinalStatus, "Completing should name the final status")
+		s.Assert().Equal(approval.InstanceRejected, *result.FinalStatus, "The emptied seat set should follow EmptyAssigneeAction")
 	})
 
 	s.Run("TransferSuperiorReplacesApplicantSeat", func() {
@@ -805,6 +842,51 @@ func (s *ApprovalProcessorTestSuite) TestConsecutiveApproverAutoPass() {
 	})
 }
 
+func (s *ApprovalProcessorTestSuite) TestPreviousVisitOutcomes() {
+	for _, tc := range []struct {
+		name       string
+		nodeKind   approval.NodeKind
+		status     approval.NodeVisitStatus
+		wantAction engine.NodeAction
+	}{
+		{"Rejected", approval.NodeApproval, approval.NodeVisitRejected, engine.NodeActionWait},
+		{"Canceled", approval.NodeApproval, approval.NodeVisitCanceled, engine.NodeActionWait},
+		{"PassedWithoutSeats", approval.NodeApproval, approval.NodeVisitPassed, engine.NodeActionWait},
+		{"InterveningHandle", approval.NodeHandle, approval.NodeVisitPassed, engine.NodeActionContinue},
+		{"InterveningCC", approval.NodeCC, approval.NodeVisitPassed, engine.NodeActionContinue},
+		{"InterveningStart", approval.NodeStart, approval.NodeVisitPassed, engine.NodeActionWait},
+		{"CanceledCC", approval.NodeCC, approval.NodeVisitCanceled, engine.NodeActionWait},
+	} {
+		s.Run(tc.name, func() {
+			defer s.CleanTransientData(s.T())
+
+			instance := s.NewInstance(s.T(), "applicant")
+			first := s.InsertPreviousApprovalNode(s.T(), "first-"+tc.name)
+			s.InsertApprovedTasks(s.T(), instance.ID, first, []string{"x"})
+			second := &approval.FlowNode{FlowVersionID: s.FlowVersionID, Key: "second-" + tc.name, Kind: tc.nodeKind, Name: tc.name}
+			_, err := s.DB.NewInsert().Model(second).Exec(s.Ctx)
+			s.Require().NoError(err, "Should insert the intervening node")
+
+			visit := s.EnsureVisit(s.T(), instance.ID, second.ID, tc.status)
+			if tc.nodeKind == approval.NodeApproval && tc.status != approval.NodeVisitPassed {
+				_, err = s.DB.NewInsert().Model(&approval.Task{
+					TenantID: instance.TenantID, InstanceID: instance.ID, NodeID: second.ID, VisitID: visit.ID,
+					AssigneeID: "x", Status: approval.TaskApproved,
+				}).Exec(s.Ctx)
+				s.Require().NoError(err, "A peer may have approved before the visit ended")
+			}
+
+			s.InsertAssigneeConfig(s.T(), []string{"x"})
+			pc := s.NewProcessContext(s.T(), instance, s.NewNode(func(n *approval.FlowNode) {
+				n.ConsecutiveApproverAction = approval.ConsecutiveApproverAutoPass
+			}))
+			result, err := s.processor.Process(s.Ctx, pc)
+			s.Require().NoError(err, "Should look up the previous approval visit")
+			s.Equal(tc.wantAction, result.Action, "Only the most recent concluded approval visit can supply a vote")
+		})
+	}
+}
+
 func (s *ApprovalProcessorTestSuite) TestDBError() {
 	instance := s.NewInstance(s.T(), "applicant-1")
 	s.InsertAssigneeConfig(s.T(), []string{"user-1"})
@@ -822,4 +904,126 @@ func (s *ApprovalProcessorTestSuite) TestDBError() {
 
 	_, err := s.processor.Process(canceledCtx, pc)
 	s.Require().Error(err, "Should return error when context is canceled")
+}
+
+func (s *ApprovalProcessorTestSuite) TestHandoverPipeline() {
+	d := &approval.Delegation{FlowID: &s.FlowID, DelegatorID: "successor", DelegateeID: "delegate", IsActive: true, StartsAt: timex.Now().AddHours(-2), EndsAt: timex.Now().AddHours(2)}
+	_, err := s.DB.NewInsert().Model(d).Exec(s.Ctx)
+
+	s.Require().NoError(err, "Should create successor's delegation")
+	defer func() {
+		_, err := s.DB.NewDelete().Model(d).WherePK().Exec(s.Ctx)
+		s.Require().NoError(err, "Should clean delegation")
+	}()
+
+	for _, tc := range []struct {
+		name              string
+		seats             []string
+		changes           handoverMap
+		fallback          bool
+		applicant         string
+		want, predecessor string
+	}{
+		{"CollidingSeats", []string{"A", "B", "departed"}, handoverMap{"A": successor("successor"), "B": successor("successor"), "departed": {}}, false, "applicant", "delegate", "A"},
+		{"DepartedDelegate", []string{"A"}, handoverMap{"A": successor("successor"), "delegate": successor("other")}, false, "applicant", "successor", "A"},
+		{"FallbackGetsDelegation", []string{"departed"}, handoverMap{"departed": {}}, true, "applicant", "delegate", ""},
+		{"SameApplicantAfterDelegation", []string{"A"}, handoverMap{"A": successor("successor")}, false, "delegate", "", ""},
+	} {
+		s.Run(tc.name, func() {
+			defer s.CleanTransientData(s.T())
+
+			instance := s.NewInstance(s.T(), tc.applicant)
+			s.InsertAssigneeConfig(s.T(), tc.seats)
+			pc := s.NewProcessContext(s.T(), instance, s.NewNode(func(n *approval.FlowNode) {
+				n.SameApplicantAction = approval.SameApplicantAutoPass
+				if tc.fallback {
+					n.EmptyAssigneeAction = approval.EmptyAssigneeTransferSpecified
+					n.FallbackUserIDs = []string{"successor"}
+				}
+			}))
+			pc.HandoverResolver = tc.changes
+			_, err := s.processor.Process(s.Ctx, pc)
+			s.Require().NoError(err, "Should route the seats through handover and delegation")
+
+			tasks := s.QueryTasks(s.T(), instance.ID)
+			if tc.want == "" {
+				s.Empty(tasks, "Final applicant should auto-pass")
+
+				return
+			}
+
+			s.Require().Len(tasks, 1, "Should create exactly one task")
+			task := tasks[0]
+			s.Equal(tc.want, task.AssigneeID, "Should assign final actor")
+
+			if tc.want == "delegate" {
+				s.Equal(new("successor"), task.DelegatorID, "Should retain the successor's delegation")
+			}
+
+			if tc.predecessor != "" {
+				s.Equal(new(tc.predecessor), task.PredecessorID, "Should attribute the first predecessor")
+			}
+		})
+	}
+}
+
+func (s *ApprovalProcessorTestSuite) TestSuperiorSeatHandover() {
+	for _, tc := range []struct {
+		name                string
+		seats               []string
+		changes             handoverMap
+		delegateToApplicant bool
+		want, predecessor   string
+	}{
+		{"Successor", []string{"applicant"}, handoverMap{"boss": successor("new-boss")}, false, "new-boss", "boss"},
+		{"Departure", []string{"applicant"}, handoverMap{"boss": {}}, false, "fallback", ""},
+		{"SuccessorIsApplicant", []string{"applicant"}, handoverMap{"boss": successor("applicant")}, false, "fallback", ""},
+		{"DelegateIsApplicant", []string{"applicant"}, handoverMap{}, true, "fallback", ""},
+		{"ExistingSeatRetainsPredecessor", []string{"applicant", "peer"}, handoverMap{"boss": successor("new-boss"), "peer": successor("new-boss")}, false, "new-boss", "peer"},
+	} {
+		s.Run(tc.name, func() {
+			defer s.CleanTransientData(s.T())
+
+			mockSvc := new(engine.MockAssigneeService)
+			mockSvc.On("GetSuperior", mock.Anything, "applicant").Return(&approval.UserInfo{ID: "boss"}, nil).Once()
+
+			if tc.delegateToApplicant {
+				d := &approval.Delegation{
+					FlowID:      &s.FlowID,
+					DelegatorID: "boss",
+					DelegateeID: "applicant",
+					IsActive:    true,
+					StartsAt:    timex.Now().AddHours(-1),
+					EndsAt:      timex.Now().AddHours(1),
+				}
+				_, err := s.DB.NewInsert().Model(d).Exec(s.Ctx)
+
+				s.Require().NoError(err, "Should create superior delegation")
+				defer func() {
+					_, err := s.DB.NewDelete().Model(d).WherePK().Exec(s.Ctx)
+					s.Require().NoError(err, "Should clean delegation")
+				}()
+			}
+
+			inst := s.NewInstance(s.T(), "applicant")
+			s.InsertAssigneeConfig(s.T(), tc.seats)
+			pc := s.NewProcessContext(s.T(), inst, s.NewNode(func(n *approval.FlowNode) {
+				n.SameApplicantAction = approval.SameApplicantTransferSuperior
+				n.EmptyAssigneeAction = approval.EmptyAssigneeTransferSpecified
+				n.FallbackUserIDs = []string{"fallback"}
+			}))
+			pc.HandoverResolver = tc.changes
+			_, err := engine.NewApprovalProcessor(mockSvc).Process(s.Ctx, pc)
+			s.Require().NoError(err, "Should apply superior policy once")
+			tasks := s.QueryTasks(s.T(), inst.ID)
+			s.Require().Len(tasks, 1, "Only the eligible seat should remain")
+			s.Equal(tc.want, tasks[0].AssigneeID, "Should select eligible superior or fallback")
+
+			if tc.predecessor != "" {
+				s.Equal(new(tc.predecessor), tasks[0].PredecessorID, "Surviving seat keeps its predecessor")
+			}
+
+			mockSvc.AssertExpectations(s.T())
+		})
+	}
 }

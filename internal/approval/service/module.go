@@ -4,8 +4,11 @@ import (
 	"go.uber.org/fx"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/calendar"
 	"github.com/coldsmirk/vef-framework-go/config"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/strategy"
+	"github.com/coldsmirk/vef-framework-go/mold"
 )
 
 // Module provides all approval services.
@@ -39,14 +42,23 @@ var Module = fx.Module(
 		// The form-data cap is host policy, so it is resolved from
 		// configuration here rather than baked into the constructors — a flow
 		// whose detail tables carry thousands of rows raises it without a
-		// framework rebuild.
-		func(cfg *config.ApprovalConfig) *TaskService {
-			return NewTaskService(WithFormDataMaxBytes(cfg.EffectiveFormDataMaxBytes()))
-		},
-		func(initiators *strategy.CompositeInitiatorResolver, cfg *config.ApprovalConfig) *ValidationService {
-			return NewValidationService(initiators, WithFormDataMaxBytes(cfg.EffectiveFormDataMaxBytes()))
-		},
+		// framework rebuild. The host's data-dictionary loader is optional: a
+		// host with none accepts any value for a code-set select field.
+		fx.Annotate(
+			func(cfg *config.ApprovalConfig, codeSets mold.CodeSetLoader, biz *business.Registry) *TaskService {
+				return NewTaskService(WithBusinessRegistry(biz), WithFormDataMaxBytes(cfg.EffectiveFormDataMaxBytes()), WithCodeSetLoader(codeSets))
+			},
+			fx.ParamTags(``, `optional:"true"`),
+		),
+		fx.Annotate(
+			func(initiators *strategy.CompositeInitiatorResolver, cfg *config.ApprovalConfig, codeSets mold.CodeSetLoader, cal calendar.Calendar) *ValidationService {
+				return NewValidationService(initiators, WithCalendar(cal), WithFormDataMaxBytes(cfg.EffectiveFormDataMaxBytes()), WithCodeSetLoader(codeSets))
+			},
+			fx.ParamTags(``, ``, `optional:"true"`),
+		),
+		NewParticipationReader,
+		NewAnnotationEditor,
 		NewNodeService,
-		NewInstanceService,
+		NewFormGlobalsService,
 	),
 )

@@ -21,6 +21,7 @@ const (
 	autoPassReasonExecutionType       = "节点执行类型为自动通过"
 	autoRejectReasonExecutionType     = "节点执行类型为自动拒绝"
 	autoPassReasonEmptyAssignee       = "无审批人，按节点配置自动通过"
+	autoRejectReasonEmptyAssignee     = "无审批人，按节点配置自动拒绝"
 	autoPassReasonConsecutiveApprover = "审批人在上一节点已通过，自动通过"
 	excludeReasonSameApplicant        = "审批人与发起人相同，按节点配置回避"
 	cancelReasonEntryNodePassed       = "节点已通过，剩余任务无需处理"
@@ -32,62 +33,53 @@ const (
 const AutoPassReasonSameApplicant = "审批人与发起人相同，按节点配置自动通过"
 
 // resolveAutoExecution short-circuits task nodes whose ExecutionType decides
-// the outcome without human input. AutoPass advances past the node and emits
-// NodeAutoPassedEvent so timelines render the skipped step; AutoReject
-// completes the instance as rejected (handleProcessResult publishes the
-// completion event). Both record a system action log when a request-scoped
-// collector is present.
-func resolveAutoExecution(ctx context.Context, pc *ProcessContext) (*ProcessResult, bool) {
+// the outcome without human input. It returns nil for a node people decide.
+func resolveAutoExecution(ctx context.Context, pc *ProcessContext) (*ProcessResult, error) {
 	switch pc.Node.ExecutionType {
 	case approval.ExecutionAutoPass:
-		recordSystemActionLog(ctx, pc, nil, autoPassReasonExecutionType)
-
-		return &ProcessResult{
-			Action: NodeActionContinue,
-			Events: []approval.DomainEvent{
-				approval.NewNodeAutoPassedEvent(pc.Instance, pc.Node, autoPassReasonExecutionType),
-			},
-		}, true
-
+		return nodeAutoPassResult(ctx, pc, autoPassReasonExecutionType)
 	case approval.ExecutionAutoReject:
-		recordSystemActionLog(ctx, pc, nil, autoRejectReasonExecutionType)
-
-		return &ProcessResult{
-			Action:      NodeActionComplete,
-			FinalStatus: new(approval.InstanceRejected),
-		}, true
-
+		return nodeAutoRejectResult(ctx, pc, autoRejectReasonExecutionType)
 	default:
-		return nil, false
+		return nil, nil
 	}
 }
 
 // nodeAutoPassResult builds the standard "advance without tasks" result for
-// rule-driven automatic passes (empty assignee, same applicant), pairing the
-// advance with its audit event and system action log.
-func nodeAutoPassResult(ctx context.Context, pc *ProcessContext, reason string) *ProcessResult {
-	recordSystemActionLog(ctx, pc, nil, reason)
+// automatic passes (execution type, empty assignee, same applicant), pairing
+// the advance with its audit event and system action log.
+func nodeAutoPassResult(ctx context.Context, pc *ProcessContext, reason string) (*ProcessResult, error) {
+	if err := recordSystemActionLog(ctx, pc, nil, reason); err != nil {
+		return nil, err
+	}
 
 	return &ProcessResult{
 		Action: NodeActionContinue,
 		Events: []approval.DomainEvent{
 			approval.NewNodeAutoPassedEvent(pc.Instance, pc.Node, reason),
 		},
-	}
+	}, nil
 }
 
-// recordSystemActionLog appends a system-operated ActionLog entry when the
-// request-scoped collector is available. task pins the entry to a specific
-// task for task-scoped decisions (e.g. a consecutive-approver auto-pass);
-// node-scoped decisions pass nil. Outside the CQRS pipeline (timeout scanner
-// driving the engine) the collector is absent and the corresponding domain
-// event remains the audit record.
-func recordSystemActionLog(ctx context.Context, pc *ProcessContext, task *approval.Task, reason string) {
-	collector, ok := behavior.TryActionLogCollectorFromContext(ctx)
-	if !ok {
-		return
+// nodeAutoRejectResult builds the standard "reject without tasks" result for
+// automatic rejections (execution type, empty assignee). The system action log
+// carries the reason; handleProcessResult publishes the completion event.
+func nodeAutoRejectResult(ctx context.Context, pc *ProcessContext, reason string) (*ProcessResult, error) {
+	if err := recordSystemActionLog(ctx, pc, nil, reason); err != nil {
+		return nil, err
 	}
 
+	return &ProcessResult{
+		Action:      NodeActionComplete,
+		FinalStatus: new(approval.InstanceRejected),
+	}, nil
+}
+
+// recordSystemActionLog records a system-operated ActionLog entry for an
+// engine decision. task pins the entry to a specific task for task-scoped
+// decisions (e.g. a consecutive-approver auto-pass); node-scoped decisions
+// pass nil.
+func recordSystemActionLog(ctx context.Context, pc *ProcessContext, task *approval.Task, reason string) error {
 	entry := shared.SystemOperator.NewActionLog(pc.Instance.ID, approval.ActionExecute)
 	entry.NodeID = new(pc.Node.ID)
 	entry.Opinion = new(reason)
@@ -96,7 +88,7 @@ func recordSystemActionLog(ctx context.Context, pc *ProcessContext, task *approv
 		entry.TaskID = new(task.ID)
 	}
 
-	collector.Add(entry)
+	return behavior.RecordActionLogs(ctx, pc.DB, entry)
 }
 
 // saveFormSnapshot persists a snapshot of the form data at the current node.
@@ -114,27 +106,14 @@ func saveFormSnapshot(ctx context.Context, pc *ProcessContext) error {
 	return nil
 }
 
-// resolveNodeAssignees is the single assignee-resolution pipeline for task
-// nodes: load configs, resolve to concrete users, deduplicate, apply
-// delegation, then deduplicate again. The second pass matters because two
-// distinct assignees may delegate to the same person; without it the
-// delegatee would receive duplicate tasks and double-count in pass-rule
-// totals. When delegations collide, the first delegation chain (by assignee
-// order) wins and keeps its delegator attribution.
+// resolveNodeAssignees maps configured seats through the shared actor pipeline.
 func resolveNodeAssignees(ctx context.Context, pc *ProcessContext) ([]approval.ResolvedAssignee, error) {
 	assignees, err := resolveAssignees(ctx, pc)
 	if err != nil {
 		return nil, err
 	}
 
-	assignees = deduplicateAssignees(assignees)
-
-	assignees, err = applyDelegation(ctx, pc.DB, pc.Instance.FlowID, assignees, pc.UserResolver)
-	if err != nil {
-		return nil, err
-	}
-
-	return deduplicateAssignees(assignees), nil
+	return pc.actors().Actors(ctx, pc.DB, assignees, pc.UserResolver)
 }
 
 // resolveAssignees loads the node's assignee configs and resolves them to concrete users.
@@ -175,69 +154,52 @@ func deduplicateAssignees(assignees []approval.ResolvedAssignee) []approval.Reso
 	return result
 }
 
-// findPreviousApprovalApprovers returns the set of assignee IDs who approved in the
-// most recent approval node before the current one within the same instance.
-//
-// Assumption: the instance advances through a single active path in an acyclic flow.
-// Under that model, the latest created task among prior approval nodes belongs to the
-// immediately preceding approval node. Returns an empty set if no previous approval
-// node exists.
-func findPreviousApprovalApprovers(ctx context.Context, db orm.DB, instance *approval.Instance, currentNodeID string) (collections.Set[string], error) {
-	// Step 1: Find all approval node IDs in this flow version (excluding current node)
-	var approvalNodeIDs []string
-
-	if err := db.NewSelect().
-		Model((*approval.FlowNode)(nil)).
-		Select("id").
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("flow_version_id", instance.FlowVersionID).
-				Equals("kind", string(approval.NodeApproval)).
-				NotEquals("id", currentNodeID)
-		}).
-		Scan(ctx, &approvalNodeIDs); err != nil {
-		return nil, fmt.Errorf("find approval nodes: %w", err)
+// Passed transit nodes preserve consecutive approval. A new start or any
+// unsuccessful visit breaks the chain, even if an earlier approver voted.
+func findPreviousApprovalApprovers(ctx context.Context, db orm.DB, current *approval.NodeVisit) (collections.Set[string], error) {
+	var previous struct {
+		ID     string
+		Status approval.NodeVisitStatus
+		Kind   approval.NodeKind
 	}
 
-	if len(approvalNodeIDs) == 0 {
+	err := db.NewSelect().
+		Model((*approval.NodeVisit)(nil)).
+		Select("id", "status", "afn.kind").
+		Join((*approval.FlowNode)(nil), func(cb orm.ConditionBuilder) {
+			cb.EqualsColumn("afn.id", "anv.node_id")
+		}).
+		Where(func(cb orm.ConditionBuilder) {
+			cb.Equals("instance_id", current.InstanceID).
+				LessThan("sequence", current.Sequence).
+				NotEquals("status", approval.NodeVisitActive).
+				Group(func(cb orm.ConditionBuilder) {
+					cb.NotEquals("status", approval.NodeVisitPassed).
+						OrIn("afn.kind", []approval.NodeKind{approval.NodeApproval, approval.NodeStart})
+				})
+		}).
+		OrderByDesc("sequence").
+		Limit(1).
+		Scan(ctx, &previous)
+	if err != nil && !result.IsRecordNotFound(err) {
+		return nil, fmt.Errorf("find previous approval visit: %w", err)
+	}
+
+	if previous.Kind != approval.NodeApproval || previous.Status != approval.NodeVisitPassed {
 		return collections.NewHashSet[string](), nil
 	}
 
-	// Step 2: Under the single-active-path assumption above, the latest task
-	// created for any prior approval node identifies the immediately preceding
-	// approval node in this instance.
-	var prevNodeID string
-
-	if err := db.NewSelect().
-		Model((*approval.Task)(nil)).
-		Select("node_id").
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("instance_id", instance.ID).
-				In("node_id", approvalNodeIDs)
-		}).
-		OrderByDesc("created_at").
-		Limit(1).
-		Scan(ctx, &prevNodeID); err != nil {
-		if result.IsRecordNotFound(err) {
-			// No previous approval node has been processed yet
-			return collections.NewHashSet[string](), nil
-		}
-
-		return nil, fmt.Errorf("find previous approval node: %w", err)
-	}
-
-	// Step 3: Get assignee IDs of approved tasks in the previous approval node
 	var approvedAssigneeIDs []string
 
 	if err := db.NewSelect().
 		Model((*approval.Task)(nil)).
 		Select("assignee_id").
 		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("instance_id", instance.ID).
-				Equals("node_id", prevNodeID).
-				Equals("status", string(approval.TaskApproved))
+			cb.Equals("visit_id", previous.ID).
+				Equals("status", approval.TaskApproved)
 		}).
 		Scan(ctx, &approvedAssigneeIDs); err != nil {
-		return nil, fmt.Errorf("find approved assignees in previous node: %w", err)
+		return nil, fmt.Errorf("find approved assignees in previous visit: %w", err)
 	}
 
 	return collections.NewHashSetFrom(approvedAssigneeIDs...), nil
@@ -246,7 +208,13 @@ func findPreviousApprovalApprovers(ctx context.Context, db orm.DB, instance *app
 // applyDelegation resolves delegation chains for each assignee, replacing
 // delegators with delegatees. A delegated entry keeps the original assignee as
 // Delegator so the task can attribute both parties.
-func applyDelegation(ctx context.Context, db orm.DB, flowID string, assignees []approval.ResolvedAssignee, userResolver approval.UserInfoResolver) ([]approval.ResolvedAssignee, error) {
+func (r *ActorResolution) applyDelegation(
+	ctx context.Context,
+	db orm.DB,
+	flowID string,
+	assignees []approval.ResolvedAssignee,
+	userResolver approval.UserInfoResolver,
+) ([]approval.ResolvedAssignee, error) {
 	categoryID, err := loadFlowCategoryID(ctx, db, flowID)
 	if err != nil {
 		return nil, err
@@ -257,7 +225,7 @@ func applyDelegation(ctx context.Context, db orm.DB, flowID string, assignees []
 	var delegateeIDs []string
 
 	for i, assignee := range assignees {
-		delegateeID, _, err := resolveDelegationChain(ctx, db, assignee.User.ID, flowID, categoryID)
+		delegateeID, _, err := r.resolveDelegationChain(ctx, db, assignee.User.ID, flowID, categoryID)
 		if err != nil {
 			return nil, err
 		}
@@ -282,10 +250,11 @@ func applyDelegation(ctx context.Context, db orm.DB, flowID string, assignees []
 			delegatee := delegateeInfos[delegateeID]
 			delegatee.ID = delegateeID
 			delegator := assignee.User
-			result[i] = approval.ResolvedAssignee{User: delegatee, Delegator: &delegator}
-		} else {
-			result[i] = assignee
+			assignee.User = delegatee
+			assignee.Delegator = &delegator
 		}
+
+		result[i] = assignee
 	}
 
 	return result, nil
@@ -296,25 +265,16 @@ func applyDelegation(ctx context.Context, db orm.DB, flowID string, assignees []
 // node visit that created it — every task belongs to exactly one visit.
 func buildTask(pc *ProcessContext, assignee approval.ResolvedAssignee, deadline *timex.DateTime) *approval.Task {
 	task := &approval.Task{
-		TenantID:               pc.Instance.TenantID,
-		InstanceID:             pc.Instance.ID,
-		NodeID:                 pc.Node.ID,
-		VisitID:                pc.Visit.ID,
-		AssigneeID:             assignee.User.ID,
-		AssigneeName:           assignee.User.Name,
-		AssigneeDepartmentID:   assignee.User.DepartmentID,
-		AssigneeDepartmentName: assignee.User.DepartmentName,
-		SortOrder:              0,
-		Status:                 approval.TaskPending,
-		Deadline:               deadline,
+		TenantID:   pc.Instance.TenantID,
+		InstanceID: pc.Instance.ID,
+		NodeID:     pc.Node.ID,
+		VisitID:    pc.Visit.ID,
+		SortOrder:  0,
+		Status:     approval.TaskPending,
+		Deadline:   deadline,
 	}
 
-	if assignee.Delegator != nil {
-		task.DelegatorID = new(assignee.Delegator.ID)
-		task.DelegatorName = new(assignee.Delegator.Name)
-		task.DelegatorDepartmentID = assignee.Delegator.DepartmentID
-		task.DelegatorDepartmentName = assignee.Delegator.DepartmentName
-	}
+	AssignTask(task, assignee)
 
 	return task
 }
@@ -397,21 +357,21 @@ func createTasksForUsers(ctx context.Context, pc *ProcessContext, userIDs []stri
 		return nil, fmt.Errorf("resolve user info: %w", err)
 	}
 
-	deadline := computeDeadline(pc.Node)
-
-	tasks := make([]*approval.Task, len(normalizedIDs))
-
-	for i, uid := range normalizedIDs {
-		info := infos[uid]
-		info.ID = uid
-		tasks[i] = buildTask(pc, approval.ResolvedAssignee{User: info}, deadline)
+	actors, err := pc.actors().Actors(ctx, pc.DB, Seats(normalizedIDs, infos), pc.UserResolver)
+	if err != nil {
+		return nil, err
 	}
 
-	if _, err := pc.DB.NewInsert().Model(&tasks).Exec(ctx); err != nil {
-		return nil, fmt.Errorf("create tasks: %w", err)
+	if len(actors) == 0 {
+		return nil, approval.ErrNoAssignee
 	}
 
-	return &ProcessResult{Action: NodeActionWait, Events: taskCreatedEventsFor(pc, tasks)}, nil
+	events, err := createTasksWithDelegation(ctx, pc, actors)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ProcessResult{Action: NodeActionWait, Events: events}, nil
 }
 
 // handleEmptyAssignee handles the case when no assignees are resolved.
@@ -419,7 +379,10 @@ func createTasksForUsers(ctx context.Context, pc *ProcessContext, userIDs []stri
 func handleEmptyAssignee(ctx context.Context, pc *ProcessContext, assigneeService approval.AssigneeService) (*ProcessResult, error) {
 	switch pc.Node.EmptyAssigneeAction {
 	case approval.EmptyAssigneeAutoPass:
-		return nodeAutoPassResult(ctx, pc, autoPassReasonEmptyAssignee), nil
+		return nodeAutoPassResult(ctx, pc, autoPassReasonEmptyAssignee)
+
+	case approval.EmptyAssigneeAutoReject:
+		return nodeAutoRejectResult(ctx, pc, autoRejectReasonEmptyAssignee)
 
 	case approval.EmptyAssigneeTransferAdmin:
 		return createTasksForUsers(ctx, pc, pc.Node.AdminUserIDs)
@@ -504,7 +467,7 @@ func loadFlowCategoryID(ctx context.Context, db orm.DB, flowID string) (string, 
 
 // resolveDelegationChain resolves a delegation chain A->B->C with cycle detection.
 // Matching priority: flow-specific > category-specific > global (by created_at DESC).
-func resolveDelegationChain(ctx context.Context, db orm.DB, userID, flowID, flowCategoryID string) (delegateeID, originalUserID string, err error) {
+func (r *ActorResolution) resolveDelegationChain(ctx context.Context, db orm.DB, userID, flowID, flowCategoryID string) (delegateeID, originalUserID string, err error) {
 	const maxDepth = 10
 
 	var (
@@ -541,6 +504,14 @@ func resolveDelegationChain(ctx context.Context, db orm.DB, userID, flowID, flow
 
 		nextID := matched.DelegateeID
 		if visited.Contains(nextID) {
+			break
+		}
+
+		if err := r.load(ctx, []string{nextID}); err != nil {
+			return "", "", err
+		}
+
+		if r.records[nextID] != nil {
 			break
 		}
 

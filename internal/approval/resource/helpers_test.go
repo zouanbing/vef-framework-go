@@ -87,7 +87,7 @@ type MockInstanceNoGenerator struct {
 	counter atomic.Int64
 }
 
-func (g *MockInstanceNoGenerator) Generate(_ context.Context, flowCode string) (string, error) {
+func (g *MockInstanceNoGenerator) Generate(_ context.Context, _, flowCode string) (string, error) {
 	n := g.counter.Add(1)
 
 	return fmt.Sprintf("%s-%04d", flowCode, n), nil
@@ -107,7 +107,12 @@ func setupResourceApp(s *apptest.Suite, extra ...fx.Option) (orm.DB, string) {
 
 	opts := []fx.Option{
 		fx.Replace(
-			pgContainer.DataSource,
+			// The primary data source is read from DataSourcesConfig; replacing a
+			// lone DataSourceConfig would leave the app on the harness's default
+			// in-memory SQLite while the container idled.
+			&config.DataSourcesConfig{Map: map[string]config.DataSourceConfig{
+				config.PrimaryDataSourceName: *pgContainer.DataSource,
+			}},
 			&security.JWTConfig{
 				Secret:   security.DefaultJWTSecret,
 				Audience: "test_app",
@@ -167,7 +172,7 @@ func deleteAll(ctx context.Context, db orm.DB, models ...any) {
 // cleanRuntimeData removes runtime data (instances, tasks, etc.) while preserving flow definitions.
 func cleanRuntimeData(ctx context.Context, db orm.DB) {
 	deleteAll(ctx, db,
-
+		(*approval.VoidRecord)(nil),
 		(*approval.ActionLog)(nil),
 		(*approval.UrgeRecord)(nil),
 		(*approval.CCRecord)(nil),
@@ -181,6 +186,7 @@ func cleanRuntimeData(ctx context.Context, db orm.DB) {
 func cleanAllApprovalData(ctx context.Context, db orm.DB) {
 	cleanRuntimeData(ctx, db)
 	deleteAll(ctx, db,
+		(*approval.FormStorage)(nil),
 		(*approval.FlowEdge)(nil),
 		(*approval.FlowNodeCC)(nil),
 		(*approval.FlowNodeAssignee)(nil),

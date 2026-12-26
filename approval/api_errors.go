@@ -22,18 +22,52 @@ const (
 	ErrCodeInvalidTitleTemplate      = 40009
 	ErrCodeInvalidFormDesign         = 40010
 	ErrCodeBindingIncomplete         = 40011
-	ErrCodeInvalidBindingMode        = 40012
-	ErrCodeInvalidInitiatorKind      = 40013
-	ErrCodeInvalidStorageMode        = 40014
-	// 40015 is retired (former flow-binding lock); do not reassign it.
-	ErrCodeBindingColumnsConflict      = 40016
-	ErrCodeBindingUnexpected           = 40017
+	// 40012 is retired with the flow binding mode.
+	ErrCodeInvalidInitiatorKind = 40013
+	// 40014 is retired (former version storage mode) and 40015 is retired
+	// (former flow-binding lock); do not reassign them.
+	ErrCodeBindingColumnsConflict = 40016
+	// 40017 is retired with the flow binding mode; do not reassign it.
 	ErrCodeBindingSchemaInvalid        = 40018
 	ErrCodeBindingKeyNotUnique         = 40019
 	ErrCodeBindingStatusMappingInvalid = 40020
 	ErrCodeInvalidFlowLabel            = 40021
 	ErrCodeInitiatorsNotAllowed        = 40022
 	ErrCodeInitiatorsRequired          = 40023
+	// 40024 is retired (former shared-flow people rule); do not reassign it.
+	ErrCodeCategoryNotFound          = 40025
+	ErrCodeSharedFlowCodeExists      = 40026
+	ErrCodeInitiationWindowClosed    = 40027
+	ErrCodeUserHandedOver            = 40028
+	ErrCodeBusinessKindNotRegistered = 40029
+	ErrCodeBusinessKindRequired      = 40030
+	ErrCodeAnnotationNotFound        = 40031
+	ErrCodeAnnotationNotEditable     = 40032
+	ErrCodeAnnotationAnchorInvalid   = 40033
+	ErrCodeAnnotationAudienceInvalid = 40034
+	ErrCodeAnnotationNotAllowed      = 40035
+
+	ErrCodeVoidNotAllowed      = 40036
+	ErrCodeInstanceNotVoidable = 40037
+	ErrCodeVoidBlocked         = 40038
+	ErrCodeVoidRequestPending  = 40039
+	ErrCodeVoidPolicyInvalid   = 40040
+	ErrCodeIdempotencyConflict = 40041
+
+	// 40042 and 40045 are retired with the version storage mode; do not
+	// reassign them.
+	ErrCodeFormTableNameInvalid      = 40043
+	ErrCodeFormTableNameTaken        = 40044
+	ErrCodeFormMigrationRuleRequired = 40046
+	ErrCodeFormMigrationInvalid      = 40047
+	ErrCodeFormMigrationStale        = 40048
+	ErrCodeFormTableNotApplicable    = 40049
+	ErrCodeFlowCodeMismatch          = 40050
+	ErrCodeFlowCodeReserved          = 40051
+	ErrCodeFlowCodeRequired          = 40052
+	ErrCodeBusinessKindFixed         = 40053
+	ErrCodeFormTableEnabled          = 40054
+	ErrCodeFormTableNotEnabled       = 40055
 
 	ErrCodeInstanceNotFound          = 40101
 	ErrCodeInstanceCompleted         = 40102
@@ -72,6 +106,7 @@ const (
 
 	ErrCodeAccessDenied        = 40701
 	ErrCodeTerminateNotAllowed = 40702
+	ErrCodeCrossTenantAccess   = 40703
 )
 
 // Outward-facing error sentinels. Messages are resolved through i18n at
@@ -114,14 +149,9 @@ var (
 	// validation pattern) so configuration faults never surface as data
 	// errors to the applicant.
 	ErrInvalidFormDesign = result.Err(i18n.T("approval_invalid_form_design"), result.WithCode(ErrCodeInvalidFormDesign))
-	// ErrBindingIncomplete rejects a BindingMode=business flow missing its table,
+	// ErrBindingIncomplete rejects a business binding missing its table,
 	// key columns, status column, or instance-ID fencing column at save time.
 	ErrBindingIncomplete = result.Err(i18n.T("approval_binding_incomplete"), result.WithCode(ErrCodeBindingIncomplete))
-
-	// ErrInvalidBindingMode rejects an out-of-enum flow binding mode at save
-	// time — an unknown value would silently behave like "standalone" and
-	// disable the business write-back.
-	ErrInvalidBindingMode = result.Err(i18n.T("approval_invalid_binding_mode"), result.WithCode(ErrCodeInvalidBindingMode))
 
 	// ErrInvalidInitiatorKind rejects an out-of-enum initiator kind at save
 	// time — an unknown value would silently never match any user.
@@ -139,17 +169,69 @@ var (
 	// initiator list unambiguous: it means exactly "open to everyone", so one
 	// query answers who may start a flow.
 	ErrInitiatorsRequired = result.Err(i18n.T("approval_initiators_required"), result.WithCode(ErrCodeInitiatorsRequired))
-	// ErrInvalidStorageMode rejects a deploy whose storage mode is neither
-	// "json" nor "table". The mode is fixed for the version's lifetime and
-	// drives whether a dedicated physical form table is generated at publish,
-	// so an unrecognized value must be caught when the version is created.
-	ErrInvalidStorageMode = result.Err(i18n.T("approval_invalid_storage_mode"), result.WithCode(ErrCodeInvalidStorageMode))
+	// ErrCategoryNotFound rejects placing a flow or a category under a category
+	// that does not exist or belongs to another tenant. A flow and its category,
+	// and a category and its parent, always share a tenant — a shared flow sits
+	// under a category of the tenant that owns it.
+	ErrCategoryNotFound          = result.Err(i18n.T("approval_category_not_found"), result.WithCode(ErrCodeCategoryNotFound))
+	ErrBusinessKindNotRegistered = result.Err(i18n.T("approval_business_kind_not_registered"), result.WithCode(ErrCodeBusinessKindNotRegistered))
+	ErrVoidNotAllowed            = result.Err(i18n.T("approval_void_not_allowed"), result.WithCode(ErrCodeVoidNotAllowed))
+	ErrInstanceNotVoidable       = result.Err(i18n.T("approval_instance_not_voidable"), result.WithCode(ErrCodeInstanceNotVoidable))
+	ErrVoidBlocked               = result.Err(i18n.T("approval_void_blocked"), result.WithCode(ErrCodeVoidBlocked))
+	ErrVoidRequestPending        = result.Err(i18n.T("approval_void_request_pending"), result.WithCode(ErrCodeVoidRequestPending))
+	ErrIdempotencyConflict       = result.Err(i18n.T("approval_idempotency_conflict"), result.WithCode(ErrCodeIdempotencyConflict))
+	ErrVoidPolicyInvalid         = result.Err(i18n.T("approval_void_policy_invalid"), result.WithCode(ErrCodeVoidPolicyInvalid))
+	ErrAnnotationNotFound        = result.Err(i18n.T("approval_annotation_not_found"), result.WithCode(ErrCodeAnnotationNotFound))
+	ErrAnnotationNotEditable     = result.Err(i18n.T("approval_annotation_not_editable"), result.WithCode(ErrCodeAnnotationNotEditable))
+	ErrAnnotationAnchorInvalid   = result.Err(i18n.T("approval_annotation_anchor_invalid"), result.WithCode(ErrCodeAnnotationAnchorInvalid))
+	ErrAnnotationAudienceInvalid = result.Err(i18n.T("approval_annotation_audience_invalid"), result.WithCode(ErrCodeAnnotationAudienceInvalid))
+	ErrAnnotationNotAllowed      = result.Err(i18n.T("approval_annotation_not_allowed"), result.WithCode(ErrCodeAnnotationNotAllowed))
+	ErrBusinessKindRequired      = result.Err(i18n.T("approval_business_kind_required"), result.WithCode(ErrCodeBusinessKindRequired))
+	ErrUserHandedOver            = result.Err(i18n.T("approval_user_handed_over"), result.WithCode(ErrCodeUserHandedOver))
+	ErrInitiationWindowClosed    = result.Err(i18n.T("approval_initiation_window_closed"), result.WithCode(ErrCodeInitiationWindowClosed))
+	// ErrSharedFlowCodeExists rejects creating a shared flow whose code another
+	// shared flow already holds, in whichever tenant. Every tenant is offered
+	// every shared flow, so two with one code would leave a code naming two
+	// flows in a tenant that defines neither.
+	ErrSharedFlowCodeExists = result.Err(i18n.T("approval_shared_flow_code_exists"), result.WithCode(ErrCodeSharedFlowCodeExists))
+	// ErrFlowCodeRequired rejects a flow without a code whose kind declares
+	// none to take.
+	ErrFlowCodeRequired = result.Err(i18n.T("approval_flow_code_required"), result.WithCode(ErrCodeFlowCodeRequired))
+	// ErrFormTableNameInvalid rejects a storage table name that is not lowercase
+	// words joined by single underscores within the length limit.
+	ErrFormTableNameInvalid = result.Err(i18n.T("approval_form_table_name_invalid"), result.WithCode(ErrCodeFormTableNameInvalid))
+	// ErrFormTableNameTaken rejects a storage table name another flow holds or
+	// whose physical table already exists in the database.
+	ErrFormTableNameTaken = result.Err(i18n.T("approval_form_table_name_taken"), result.WithCode(ErrCodeFormTableNameTaken))
+	// ErrFormTableEnabled rejects turning table storage on for a flow that
+	// already has it.
+	ErrFormTableEnabled = result.Err(i18n.T("approval_form_table_enabled"), result.WithCode(ErrCodeFormTableEnabled))
+	// ErrFormTableNotEnabled rejects rebuilding or turning off the table storage
+	// of a flow that has none.
+	ErrFormTableNotEnabled = result.Err(i18n.T("approval_form_table_not_enabled"), result.WithCode(ErrCodeFormTableNotEnabled))
+	// ErrFormTableNotApplicable rejects table storage on a business flow, whose
+	// data the business tables hold: turning it on for one, or giving a business
+	// kind to a flow that has it.
+	ErrFormTableNotApplicable = result.Err(i18n.T("approval_form_table_not_applicable"), result.WithCode(ErrCodeFormTableNotApplicable))
+	// ErrFormMigrationRuleRequired rejects deploying to a flow with table
+	// storage a design that changes a field's column type incompatibly without
+	// a conversion expression for it.
+	ErrFormMigrationRuleRequired = result.Err(
+		i18n.T("approval_form_migration_rule_required"),
+		result.WithCode(ErrCodeFormMigrationRuleRequired),
+	)
+	// ErrFormMigrationInvalid rejects a malformed conversion rule: an unknown
+	// target or source, a source of another shape, an expression that does not
+	// compile, or a default the target column cannot hold.
+	ErrFormMigrationInvalid = result.Err(i18n.T("approval_form_migration_invalid"), result.WithCode(ErrCodeFormMigrationInvalid))
+	// ErrFormMigrationStale rejects publishing a version whose conversion rules
+	// were written against a version that is no longer the published one, or
+	// that was saved before its flow had table storage and so has none; saving
+	// the design again writes them against the published version.
+	ErrFormMigrationStale = result.Err(i18n.T("approval_form_migration_stale"), result.WithCode(ErrCodeFormMigrationStale))
 	// ErrBindingColumnsConflict rejects duplicate key/write-back columns, which
 	// could otherwise mutate the lookup key or assign one column twice.
 	ErrBindingColumnsConflict = result.Err(i18n.T("approval_binding_columns_conflict"), result.WithCode(ErrCodeBindingColumnsConflict))
-	// ErrBindingUnexpected rejects business binding configuration on a
-	// standalone flow.
-	ErrBindingUnexpected = result.Err(i18n.T("approval_binding_unexpected"), result.WithCode(ErrCodeBindingUnexpected))
 	// ErrBindingKeyNotUnique rejects key columns that are not backed by one
 	// complete, non-null primary or unique key.
 	ErrBindingKeyNotUnique = result.Err(i18n.T("approval_binding_key_not_unique"), result.WithCode(ErrCodeBindingKeyNotUnique))
@@ -209,6 +291,13 @@ var (
 	// has no terminate transition on the instance state machine (already in
 	// a final status).
 	ErrTerminateNotAllowed = result.Err(i18n.T("approval_terminate_not_allowed"), result.WithCode(ErrCodeTerminateNotAllowed))
+	// ErrCrossTenantAccess is what CallerContext answers when a caller without
+	// authority over a tenant — one belonging to another tenant or to none —
+	// acts on that tenant's data. Lookups of a
+	// single entity usually translate it into their not-found error, so a
+	// probing caller cannot tell an entity of another tenant from a missing
+	// one; lists and writes surface it as is.
+	ErrCrossTenantAccess = result.Err(i18n.T("approval_cross_tenant_access"), result.WithCode(ErrCodeCrossTenantAccess))
 )
 
 // ErrBindingTableMissing rejects a binding whose configured table does not
@@ -219,6 +308,36 @@ func ErrBindingTableMissing(table string) result.Error {
 	return result.Err(
 		i18n.T("approval_binding_table_missing", map[string]any{"table": table}),
 		result.WithCode(ErrCodeBindingSchemaInvalid),
+	)
+}
+
+// ErrFlowCodeMismatch rejects a flow of a single-flow kind whose code is not
+// the one the kind declares (BusinessKindDescriptor.FlowCode): business code
+// starts the kind by that code, so a flow under another one is never reached.
+func ErrFlowCodeMismatch(kind BusinessKind, code string) result.Error {
+	return result.Err(
+		i18n.T("approval_flow_code_mismatch", map[string]any{"kind": kind, "code": code}),
+		result.WithCode(ErrCodeFlowCodeMismatch),
+	)
+}
+
+// ErrFlowCodeReserved rejects a flow taking a code a single-flow kind declares
+// when the flow is not of that kind: business code starting the kind would
+// reach it instead of a flow its handler serves.
+func ErrFlowCodeReserved(code string, kind BusinessKind) result.Error {
+	return result.Err(
+		i18n.T("approval_flow_code_reserved", map[string]any{"code": code, "kind": kind}),
+		result.WithCode(ErrCodeFlowCodeReserved),
+	)
+}
+
+// ErrBusinessKindFixed rejects giving a flow a business kind when it already
+// serves another one: business code starts a kind by its flows, and their
+// instances and write-back follow the kind, so a flow's kind never changes.
+func ErrBusinessKindFixed(kind BusinessKind) result.Error {
+	return result.Err(
+		i18n.T("approval_business_kind_fixed", map[string]any{"kind": kind}),
+		result.WithCode(ErrCodeBusinessKindFixed),
 	)
 }
 

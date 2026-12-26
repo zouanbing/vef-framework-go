@@ -24,8 +24,8 @@ func NewApprovalProcessor(assigneeService approval.AssigneeService) *ApprovalPro
 func (*ApprovalProcessor) NodeKind() approval.NodeKind { return approval.NodeApproval }
 
 func (p *ApprovalProcessor) Process(ctx context.Context, pc *ProcessContext) (*ProcessResult, error) {
-	if result, handled := resolveAutoExecution(ctx, pc); handled {
-		return result, nil
+	if result, err := resolveAutoExecution(ctx, pc); err != nil || result != nil {
+		return result, err
 	}
 
 	if err := saveFormSnapshot(ctx, pc); err != nil {
@@ -110,7 +110,7 @@ func (*ApprovalProcessor) createApprovalTasks(ctx context.Context, pc *ProcessCo
 // that emptied the set and fell back to EmptyAssigneeAction). Auto-pass over a
 // mixed set is settled per task after creation — see entryAutoPassRule.
 func (p *ApprovalProcessor) applySameApplicantPolicy(ctx context.Context, pc *ProcessContext, assignees []approval.ResolvedAssignee) ([]approval.ResolvedAssignee, *ProcessResult, error) {
-	if !containsApplicant(assignees, pc.Instance.ApplicantID) {
+	if !containsAssignee(assignees, pc.Instance.ApplicantID) {
 		return assignees, nil, nil
 	}
 
@@ -120,25 +120,19 @@ func (p *ApprovalProcessor) applySameApplicantPolicy(ctx context.Context, pc *Pr
 		// applicant means they are the only approver: nothing is left to
 		// decide and the node passes without tasks.
 		if len(assignees) == 1 {
-			return nil, nodeAutoPassResult(ctx, pc, AutoPassReasonSameApplicant), nil
+			result, err := nodeAutoPassResult(ctx, pc, AutoPassReasonSameApplicant)
+
+			return nil, result, err
 		}
 
 		return assignees, nil, nil
 
 	case approval.SameApplicantExclude:
-		recordSystemActionLog(ctx, pc, nil, excludeReasonSameApplicant)
-
-		remaining := slices.DeleteFunc(slices.Clone(assignees), func(a approval.ResolvedAssignee) bool {
-			return a.User.ID == pc.Instance.ApplicantID
-		})
-
-		if len(remaining) == 0 {
-			result, err := handleEmptyAssignee(ctx, pc, p.assigneeService)
-
-			return nil, result, err
+		if err := recordSystemActionLog(ctx, pc, nil, excludeReasonSameApplicant); err != nil {
+			return nil, nil, err
 		}
 
-		return remaining, nil, nil
+		return p.excludeApplicant(ctx, pc, assignees)
 
 	case approval.SameApplicantTransferSuperior:
 		superior, err := p.resolveSuperiorSeat(ctx, pc)
@@ -146,18 +140,40 @@ func (p *ApprovalProcessor) applySameApplicantPolicy(ctx context.Context, pc *Pr
 			return nil, nil, err
 		}
 
+		actors, err := pc.actors().Actors(ctx, pc.DB, []approval.ResolvedAssignee{superior}, pc.UserResolver)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Existing seats retain their attribution when the replacement collides.
+		if len(actors) == 0 || actors[0].User.ID == pc.Instance.ApplicantID || containsAssignee(assignees, actors[0].User.ID) {
+			return p.excludeApplicant(ctx, pc, assignees)
+		}
+
 		replaced := slices.Clone(assignees)
 		for i := range replaced {
 			if replaced[i].User.ID == pc.Instance.ApplicantID {
-				replaced[i] = superior
+				replaced[i] = actors[0]
+
+				break
 			}
 		}
 
-		return deduplicateAssignees(replaced), nil, nil
+		return replaced, nil, nil
 
 	default: // SameApplicantSelfApprove and unrecognized values: the applicant approves like any other assignee.
 		return assignees, nil, nil
 	}
+}
+
+func (p *ApprovalProcessor) excludeApplicant(ctx context.Context, pc *ProcessContext, assignees []approval.ResolvedAssignee) ([]approval.ResolvedAssignee, *ProcessResult, error) {
+	remaining := slices.DeleteFunc(slices.Clone(assignees), func(seat approval.ResolvedAssignee) bool { return seat.User.ID == pc.Instance.ApplicantID })
+	if len(remaining) > 0 {
+		return remaining, nil, nil
+	}
+
+	result, err := handleEmptyAssignee(ctx, pc, p.assigneeService)
+
+	return nil, result, err
 }
 
 // resolveSuperiorSeat resolves the applicant's superior into a seat, with the
@@ -195,14 +211,14 @@ type autoPassRule func(assigneeID string) (reason string, ok bool)
 func (*ApprovalProcessor) entryAutoPassRule(ctx context.Context, pc *ProcessContext, assignees []approval.ResolvedAssignee) (autoPassRule, error) {
 	var rules []autoPassRule
 
-	if pc.Node.SameApplicantAction == approval.SameApplicantAutoPass && containsApplicant(assignees, pc.Instance.ApplicantID) {
+	if pc.Node.SameApplicantAction == approval.SameApplicantAutoPass && containsAssignee(assignees, pc.Instance.ApplicantID) {
 		rules = append(rules, func(assigneeID string) (string, bool) {
 			return AutoPassReasonSameApplicant, assigneeID == pc.Instance.ApplicantID
 		})
 	}
 
 	if pc.Node.ConsecutiveApproverAction == approval.ConsecutiveApproverAutoPass {
-		prevApprovers, err := findPreviousApprovalApprovers(ctx, pc.DB, pc.Instance, pc.Node.ID)
+		prevApprovers, err := findPreviousApprovalApprovers(ctx, pc.DB, pc.Visit)
 		if err != nil {
 			return nil, err
 		}
@@ -237,16 +253,12 @@ func (*ApprovalProcessor) entryAutoPassRule(ctx context.Context, pc *ProcessCont
 func (*ApprovalProcessor) autoPassEligibleTasks(ctx context.Context, pc *ProcessContext, creationEvents []approval.DomainEvent, rule autoPassRule) (*ProcessResult, error) {
 	var tasks []approval.Task
 
-	// FOR UPDATE serializes concurrent writers on the same node so the
-	// in-memory task[] view used by the cascading-activation loop below
-	// stays consistent with the database; without it, a parallel update
-	// could change task[j] between our activate attempt and our retry,
-	// causing us to skip an assignee that should auto-pass.
+	// Lock this visit's seats for the cascade and the pass-rule count.
+	// Earlier visits to the same node retain their own decisions.
 	if err := pc.DB.NewSelect().
 		Model(&tasks).
 		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("instance_id", pc.Instance.ID).
-				Equals("node_id", pc.Node.ID)
+			cb.Equals("visit_id", pc.Visit.ID)
 		}).
 		OrderBy("sort_order").
 		ForUpdate().
@@ -301,7 +313,10 @@ func (*ApprovalProcessor) autoPassEligibleTasks(ctx context.Context, pc *Process
 			pc.Instance, task, pc.Node,
 			shared.SystemOperator, reason,
 		))
-		recordSystemActionLog(ctx, pc, task, reason)
+
+		if err := recordSystemActionLog(ctx, pc, task, reason); err != nil {
+			return nil, err
+		}
 
 		// For sequential approval, activate the next waiting task.
 		// The outer loop will then check if this newly activated task
@@ -444,10 +459,9 @@ func cancelRemainingEntryTasks(ctx context.Context, pc *ProcessContext, tasks []
 	return events, nil
 }
 
-// containsApplicant reports whether the applicant holds a seat in the resolved
-// assignee set, judged by the resolved actor.
-func containsApplicant(assignees []approval.ResolvedAssignee, applicantID string) bool {
+// containsAssignee reports whether the user holds a resolved seat.
+func containsAssignee(assignees []approval.ResolvedAssignee, userID string) bool {
 	return slices.ContainsFunc(assignees, func(a approval.ResolvedAssignee) bool {
-		return a.User.ID == applicantID
+		return a.User.ID == userID
 	})
 }

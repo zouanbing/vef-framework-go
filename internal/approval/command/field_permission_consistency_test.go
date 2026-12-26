@@ -2,6 +2,7 @@ package command_test
 
 import (
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/auth"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/command"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/query"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
@@ -47,10 +48,10 @@ func (s *ApproveTaskTestSuite) TestProjectionWritePathConsistency() {
 
 	// Projection side (real entry point): resolve the viewer's field permissions
 	// while the task is still pending — capture before the approve consumes it.
-	detailHandler := query.NewGetMyInstanceDetailHandler(s.db, service.NewTaskService())
+	detailHandler := query.NewGetMyInstanceDetailHandler(s.db, nil, service.NewFormGlobalsService(auth.NewDefaultInstanceGlobalsResolver()), nil)
 	detail, err := detailHandler.Handle(s.ctx, query.GetMyInstanceDetailQuery{
 		InstanceID: inst.ID,
-		UserID:     "consistency-approver",
+		Viewer:     approval.UserInfo{ID: "consistency-approver"},
 	})
 	s.Require().NoError(err, "Pending approver should resolve instance detail")
 	s.Require().Len(detail.FieldPermissions, len(fields), "Projection should carry an entry for every top-level field")

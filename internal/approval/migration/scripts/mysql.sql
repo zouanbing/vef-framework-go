@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS apv_flow (
     created_by VARCHAR(32) NOT NULL DEFAULT 'system' COMMENT 'Creator',
     updated_by VARCHAR(32) NOT NULL DEFAULT 'system' COMMENT 'Updater',
     tenant_id VARCHAR(32) NOT NULL COMMENT 'Tenant',
+    is_shared BOOLEAN NOT NULL DEFAULT false COMMENT 'Shared',
     category_id VARCHAR(32) NOT NULL COMMENT 'Category',
     code VARCHAR(64) NOT NULL COMMENT 'Code',
     name VARCHAR(128) NOT NULL COMMENT 'Name',
@@ -43,12 +44,14 @@ CREATE TABLE IF NOT EXISTS apv_flow (
     description VARCHAR(512) COMMENT 'Description',
     labels JSON COMMENT 'Labels',
     -- Data binding
-    binding_mode VARCHAR(16) NOT NULL DEFAULT 'standalone' COMMENT 'Binding Mode',
-    business_binding JSON COMMENT 'Business Binding',
+    business_kind VARCHAR(64) COMMENT 'Business Kind',
+    void_policy VARCHAR(16) NOT NULL DEFAULT 'disabled',
+    void_flow_code VARCHAR(64),
     -- Permission config
     admin_user_ids JSON NOT NULL DEFAULT (JSON_ARRAY()) COMMENT 'Admins',
     is_all_initiation_allowed BOOLEAN NOT NULL DEFAULT true COMMENT 'Open Start',
     -- Other
+    initiation_window JSON COMMENT 'Initiation Window',
     instance_title_template VARCHAR(256) NOT NULL DEFAULT '{{.flowName}}-{{.instanceNo}}' COMMENT 'Title Template',
     is_active BOOLEAN NOT NULL DEFAULT false COMMENT 'Active',
     current_version INTEGER NOT NULL DEFAULT 0 COMMENT 'Version',
@@ -84,14 +87,15 @@ CREATE TABLE IF NOT EXISTS apv_flow_version (
     status VARCHAR(16) NOT NULL DEFAULT 'draft' COMMENT 'Status',
     description VARCHAR(256) COMMENT 'Description',
     -- Design data
-    storage_mode VARCHAR(8) NOT NULL DEFAULT 'json' COMMENT 'Storage Mode',
     flow_schema JSON COMMENT 'Flow Schema',
     form_schema JSON COMMENT 'Form Schema (host designer document, verbatim)',
     form_fields JSON COMMENT 'Form Fields (derived at deploy)',
     -- Publish info
     published_at DATETIME NULL COMMENT 'Published',
     published_by VARCHAR(32) COMMENT 'Publisher',
+    business_kind VARCHAR(64) COMMENT 'Business Kind',
     business_binding JSON COMMENT 'Business Binding Snapshot',
+    form_migration JSON COMMENT 'Form Migration',
     -- Generated flag for partial unique semantics: at most one published version per flow
     is_published_flag TINYINT AS (CASE WHEN status = 'published' THEN 1 ELSE NULL END) STORED,
     CONSTRAINT pk_apv_flow_version PRIMARY KEY (id),
@@ -232,6 +236,7 @@ CREATE TABLE IF NOT EXISTS apv_instance (
     current_node_id VARCHAR(32) COMMENT 'Current Node',
     finished_at DATETIME NULL COMMENT 'Finished',
     -- Business association
+    business_kind VARCHAR(64) COMMENT 'Business Kind',
     business_ref VARCHAR(512) COMMENT 'Biz Ref',
     -- Form data
     form_data JSON COMMENT 'Form Data',
@@ -251,6 +256,19 @@ CREATE TABLE IF NOT EXISTS apv_instance (
     INDEX idx_apv_instance__applicant_id_status_created_at (applicant_id, status, created_at DESC),
     INDEX idx_apv_instance__current_node_id (current_node_id)
 ) COMMENT 'Instance';
+
+-- Tenant-scoped reservation. The instance is linked before the transaction commits.
+CREATE TABLE IF NOT EXISTS apv_submission_key (
+    tenant_id VARCHAR(32) NOT NULL,
+    idempotency_key VARBINARY(512) NOT NULL,
+    operation VARCHAR(16) NOT NULL,
+    fingerprint CHAR(64) NOT NULL,
+    instance_id VARCHAR(32),
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, idempotency_key),
+    FOREIGN KEY (instance_id) REFERENCES apv_instance(id) ON DELETE CASCADE,
+    INDEX idx_apv_submission_key__instance_id (instance_id)
+);
 
 -- Durable desired state for one business-table target
 CREATE TABLE IF NOT EXISTS apv_business_projection (
@@ -332,6 +350,11 @@ CREATE TABLE IF NOT EXISTS apv_task (
     delegator_name VARCHAR(128) COMMENT 'Delegator Name',
     delegator_department_id VARCHAR(32) COMMENT 'Delegator Dept',
     delegator_department_name VARCHAR(128) COMMENT 'Delegator Dept Name',
+    predecessor_id VARCHAR(32) COMMENT 'Predecessor',
+    predecessor_name VARCHAR(128) COMMENT 'Predecessor Name',
+    predecessor_department_id VARCHAR(32) COMMENT 'Predecessor Dept',
+    predecessor_department_name VARCHAR(128) COMMENT 'Predecessor Dept Name',
+    handover_reason VARCHAR(64) COMMENT 'Handover Reason',
     sort_order INTEGER NOT NULL DEFAULT 0 COMMENT 'Sort',
     -- Task status
     status VARCHAR(16) NOT NULL DEFAULT 'pending' COMMENT 'Status',
@@ -502,35 +525,81 @@ CREATE TABLE IF NOT EXISTS apv_urge_record (
 ) COMMENT 'Urge';
 
 -- --------------------------------------------------------------------------------
--- Table-Storage Metadata (StorageTable mode)
+-- Table-Storage State (StorageTable mode)
 -- --------------------------------------------------------------------------------
 
--- Form table: one physical form table per published version
-CREATE TABLE IF NOT EXISTS apv_form_table (
+-- Form storage: a flow's projection table name and the version its tables mirror
+CREATE TABLE IF NOT EXISTS apv_form_storage (
     id VARCHAR(32) NOT NULL COMMENT 'ID',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Created',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT 'Updated',
     created_by VARCHAR(32) NOT NULL DEFAULT 'system' COMMENT 'Creator',
+    updated_by VARCHAR(32) NOT NULL DEFAULT 'system' COMMENT 'Updater',
     flow_id VARCHAR(32) NOT NULL COMMENT 'Flow',
-    version_id VARCHAR(32) NOT NULL COMMENT 'Version',
-    physical_table_name VARCHAR(64) NOT NULL COMMENT 'Physical Table Name',
-    source_field_key VARCHAR(64) NOT NULL DEFAULT '' COMMENT 'Source Field',
-    CONSTRAINT pk_apv_form_table PRIMARY KEY (id),
-    CONSTRAINT fk_apv_form_table__version_id FOREIGN KEY (version_id) REFERENCES apv_flow_version(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    UNIQUE INDEX uk_apv_form_table__version_id_source_field_key (version_id, source_field_key)
-) COMMENT 'Form Table';
+    table_name VARCHAR(32) NOT NULL COMMENT 'Table Name',
+    version_id VARCHAR(32) COMMENT 'Mirrored Version',
+    layout_revision INTEGER NOT NULL DEFAULT 1 COMMENT 'Layout Revision',
+    is_stale BOOLEAN NOT NULL DEFAULT false COMMENT 'Stale',
+    CONSTRAINT pk_apv_form_storage PRIMARY KEY (id),
+    CONSTRAINT uk_apv_form_storage__flow_id UNIQUE (flow_id),
+    CONSTRAINT uk_apv_form_storage__table_name UNIQUE (table_name),
+    CONSTRAINT fk_apv_form_storage__flow_id FOREIGN KEY (flow_id) REFERENCES apv_flow(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT fk_apv_form_storage__version_id FOREIGN KEY (version_id) REFERENCES apv_flow_version(id) ON DELETE RESTRICT ON UPDATE CASCADE
+) COMMENT 'Form Storage';
 
--- Form table column: column definitions projected from the form schema
-CREATE TABLE IF NOT EXISTS apv_form_table_column (
-    id VARCHAR(32) NOT NULL COMMENT 'ID',
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Created',
-    created_by VARCHAR(32) NOT NULL DEFAULT 'system' COMMENT 'Creator',
-    form_table_id VARCHAR(32) NOT NULL COMMENT 'Form Table',
-    column_name VARCHAR(64) NOT NULL COMMENT 'Column Name',
-    column_type VARCHAR(32) NOT NULL COMMENT 'Column Type',
-    is_nullable BOOLEAN NOT NULL DEFAULT true COMMENT 'Nullable',
-    source_field_key VARCHAR(64) COMMENT 'Source Field Key',
-    sort_order INTEGER NOT NULL DEFAULT 0 COMMENT 'Sort',
-    CONSTRAINT pk_apv_form_table_column PRIMARY KEY (id),
-    CONSTRAINT fk_apv_form_table_column__form_table_id FOREIGN KEY (form_table_id) REFERENCES apv_form_table(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    INDEX idx_apv_form_table_column__form_table_id (form_table_id)
-) COMMENT 'Form Table Column';
+-- Annotations and applicant responses
+CREATE TABLE IF NOT EXISTS apv_annotation (
+    id VARCHAR(32) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    created_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    updated_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    tenant_id VARCHAR(32) NOT NULL,
+    instance_id VARCHAR(32) NOT NULL,
+    node_id VARCHAR(32) NOT NULL,
+    visit_id VARCHAR(32),
+    task_id VARCHAR(32),
+    author_id VARCHAR(32) NOT NULL,
+    author_name VARCHAR(128) NOT NULL,
+    author_department_id VARCHAR(32),
+    author_department_name VARCHAR(128),
+    status VARCHAR(16) NOT NULL,
+    anchor JSON,
+    content TEXT NOT NULL,
+    audience JSON NOT NULL,
+    parent_id VARCHAR(32),
+    resolution VARCHAR(16),
+    published_at DATETIME,
+    CONSTRAINT pk_apv_annotation PRIMARY KEY (id),
+    CONSTRAINT fk_apv_annotation__instance_id FOREIGN KEY (instance_id) REFERENCES apv_instance(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    INDEX idx_apv_annotation__instance_id_status (instance_id, status),
+    INDEX idx_apv_annotation__task_id (task_id),
+    INDEX idx_apv_annotation__parent_id (parent_id)
+) COMMENT 'Annotation';
+
+CREATE TABLE IF NOT EXISTS apv_void_record (
+    id VARCHAR(32) NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    created_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    updated_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    tenant_id VARCHAR(32) NOT NULL,
+    instance_id VARCHAR(32) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    request_instance_id VARCHAR(32),
+    operator_id VARCHAR(32) NOT NULL,
+    operator_name VARCHAR(128) NOT NULL,
+    operator_department_id VARCHAR(32),
+    operator_department_name VARCHAR(128),
+    reason VARCHAR(2000) NOT NULL,
+    attachments JSON,
+    options JSON,
+    reversals JSON NOT NULL,
+    follow_ups JSON NOT NULL,
+    voided_at DATETIME,
+    CONSTRAINT pk_apv_void_record PRIMARY KEY (id),
+    CONSTRAINT fk_apv_void_record__instance_id FOREIGN KEY (instance_id) REFERENCES apv_instance(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    INDEX idx_apv_void_record__instance_id_status (instance_id, status),
+    INDEX idx_apv_void_record__request_instance_id (request_instance_id),
+    INDEX idx_apv_void_record__tenant_id_status (tenant_id, status)
+) COMMENT 'Void Record';

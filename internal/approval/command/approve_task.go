@@ -25,7 +25,7 @@ type ApproveTaskHandler struct {
 	taskSvc       *service.TaskService
 	nodeSvc       *service.NodeService
 	validationSvc *service.ValidationService
-	formStorage   *storage.Dispatcher
+	formStorage   *storage.Projector
 }
 
 // NewApproveTaskHandler creates a new ApproveTaskHandler. formStorage refreshes
@@ -36,7 +36,7 @@ func NewApproveTaskHandler(
 	taskSvc *service.TaskService,
 	nodeSvc *service.NodeService,
 	validSvc *service.ValidationService,
-	formStorage *storage.Dispatcher,
+	formStorage *storage.Projector,
 ) *ApproveTaskHandler {
 	return &ApproveTaskHandler{
 		db:            db,
@@ -50,20 +50,10 @@ func NewApproveTaskHandler(
 func (h *ApproveTaskHandler) Handle(ctx context.Context, cmd ApproveTaskCmd) (cqrs.Unit, error) {
 	db := contextx.DB(ctx, h.db)
 
-	tc, err := h.taskSvc.PrepareOperation(ctx, db, cmd.TaskID, cmd.Operator, cmd.Caller, cmd.FormData)
+	action := &approval.TaskActionContext{Action: approval.ActionApprove, Operator: cmd.Operator, Opinion: cmd.Opinion, FormData: cmd.FormData}
+
+	tc, err := h.taskSvc.PrepareDecision(ctx, db, cmd.TaskID, cmd.Caller, action, h.validationSvc, nil)
 	if err != nil {
-		return cqrs.Unit{}, err
-	}
-
-	if err := h.validationSvc.ValidateOpinion(tc.Node, cmd.Opinion); err != nil {
-		return cqrs.Unit{}, err
-	}
-
-	// Approve / handle complete the node's decision, so every field the node
-	// marks required must be filled by now — against the merged form data, so an
-	// earlier participant's value counts. Reject / transfer / rollback stay
-	// exempt (they do not complete the decision).
-	if err := h.validationSvc.ValidateRequiredPermissionFields(tc.FormFields, tc.Node.FieldPermissions, tc.Instance.FormData); err != nil {
 		return cqrs.Unit{}, err
 	}
 
@@ -95,6 +85,16 @@ func (h *ApproveTaskHandler) Handle(ctx context.Context, cmd ApproveTaskCmd) (cq
 	// subscribers ahead of its cause.
 	events.Add(taskEvent)
 
+	actionType := approval.ActionApprove
+	if isHandle {
+		actionType = approval.ActionHandle
+	}
+
+	// Logged here for the same reason: the evaluation logs the engine's own
+	// decisions, which follow this one.
+	actionLog := h.taskSvc.BuildActionLog(instance.ID, task, cmd.Operator, actionType, service.ActionLogParams{Opinion: cmd.Opinion, Attachments: cmd.Attachments})
+	behavior.ActionLogCollectorFromContext(ctx).Add(actionLog)
+
 	activationEvents, err := h.taskSvc.ActivateDependentTasks(ctx, db, instance, node, task)
 	if err != nil {
 		return cqrs.Unit{}, err
@@ -116,22 +116,6 @@ func (h *ApproveTaskHandler) Handle(ctx context.Context, cmd ApproveTaskCmd) (cq
 	// Activations precede completion in the lifecycle, but only those the
 	// completion did not cancel actually happened.
 	events.Add(service.SuppressSupersededActivations(activationEvents, completionEvents)...)
-
-	actionType := approval.ActionApprove
-	if isHandle {
-		actionType = approval.ActionHandle
-	}
-
-	actionLog := h.taskSvc.BuildActionLog(instance.ID, task, cmd.Operator, actionType, service.ActionLogParams{Opinion: cmd.Opinion, Attachments: cmd.Attachments})
-	behavior.ActionLogCollectorFromContext(ctx).Add(actionLog)
-
-	// Status / current_node_id / finished_at are already persisted by the
-	// state machine through HandleNodeCompletion → ApplyInstanceTransition
-	// (or by the engine's NodeActionComplete / NodeActionWait paths). Only
-	// form_data — mutated locally via MergeFormData — still needs writing.
-	if err := h.taskSvc.PersistInstanceFormData(ctx, db, instance); err != nil {
-		return cqrs.Unit{}, err
-	}
 
 	// Keep the table-mode physical projection in lockstep with the form_data
 	// just written — an approver can edit the fields a node grants them, and

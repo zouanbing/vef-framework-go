@@ -1,6 +1,6 @@
 package formeditor
 
-import "github.com/coldsmirk/vef-framework-go/approval"
+import "github.com/coldsmirk/vef-framework-go/formapi"
 
 // richSchema is the subset of the vef-framework-react form-editor schema the
 // projector reads. The document carries far more (variables, per-device layout
@@ -49,18 +49,63 @@ type richBlock struct {
 	Precision   *int              `json:"precision"`
 	Validate    *richValidate     `json:"validate"`
 	DataSource  *richOptionSource `json:"dataSource"`
+	// LeafOnly restricts tree-select / tree-multi-select to leaf options.
+	LeafOnly bool `json:"leafOnly"`
 
 	// Upload. MaxCount decides whether the value is one storage key or a list.
 	MaxCount *int `json:"maxCount"`
 
+	// Date / DateRange calendar granularity ("year", "quarter", "month", "day").
+	Granularity string `json:"granularity"`
+
 	// Subform.
-	Template []richBlock `json:"template"`
-	MinRows  *int        `json:"minRows"`
-	MaxRows  *int        `json:"maxRows"`
+	Template []richBlock      `json:"template"`
+	Rows     *richSubformRows `json:"rows"`
 
 	// Layout containers.
 	Children []richBlock `json:"children"`
 	Tabs     []richTab   `json:"tabs"`
+}
+
+// richSubformRows mirrors the form-editor SubformRows discriminated union
+// (`{ mode: "dynamic", min, max }` | `{ mode: "fixed", item, rowSource, required }`).
+// Visual-only properties (addLabel, item.width, group.display) do not participate
+// in the approval contract and are ignored at unmarshal time.
+type richSubformRows struct {
+	Mode      string              `json:"mode"`
+	Min       *int                `json:"min"`
+	Max       *int                `json:"max"`
+	Item      *richFixedRowColumn `json:"item"`
+	RowSource *richFixedRowSource `json:"rowSource"`
+	Required  *bool               `json:"required"`
+}
+
+// richFixedRowColumn mirrors FixedRowColumn (`{ key, title?, width? }`).
+type richFixedRowColumn struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+}
+
+// richFixedRowSource mirrors FixedRowSource:
+// `{ kind: "single", dataSource }` | `{ kind: "grouped", group, groups }`.
+type richFixedRowSource struct {
+	Kind       string                `json:"kind"`
+	DataSource *richOptionSource     `json:"dataSource"`
+	Group      *richFixedRowGroupCol `json:"group"`
+	Groups     []richFixedRowGroup   `json:"groups"`
+}
+
+// richFixedRowGroupCol mirrors FixedRowGroupColumn (`{ key, display }`).
+// Display is visual-only and ignored by the Go parser.
+type richFixedRowGroupCol struct {
+	Key string `json:"key"`
+}
+
+// richFixedRowGroup mirrors FixedRowGroup (`{ value, label, dataSource }`).
+type richFixedRowGroup struct {
+	Value      string            `json:"value"`
+	Label      string            `json:"label"`
+	DataSource *richOptionSource `json:"dataSource"`
 }
 
 // richValidate mirrors the form-editor Validatable mixin. Numeric bounds are
@@ -76,30 +121,38 @@ type richValidate struct {
 	Message   string   `json:"message"`
 }
 
+// richFieldOption mirrors the form-editor hierarchical FieldOption wire shape.
+// Approval's flat FieldOption carries no children; the projector flattens or
+// strips children to plain { label, value } pairs according to the widget type.
+type richFieldOption struct {
+	Label    string            `json:"label"`
+	Value    any               `json:"value"`
+	Children []richFieldOption `json:"children"`
+}
+
 // richOptionSource is a selection field's inline option source
-// (`{ kind: "static" | "ref" | "remote", ... }`). Static and ref-to-static
-// resolve to a projected option list; a remote source is host-resolved at
-// runtime and projects its request/mapping instead, so a consumer can replay it
-// to render a stored value as its label.
+// (`{ kind: "static" | "ref" | "remote" | "codeSet", ... }`). Static and
+// ref-to-static resolve to a projected option list; a remote source is
+// host-resolved at runtime and projects its request/mapping instead, so a
+// consumer can replay it to render a stored value as its label; a code set
+// projects the host data dictionary it names.
 type richOptionSource struct {
-	Kind         string                        `json:"kind"`
-	Options      []approval.FieldOption        `json:"options"`
-	DataSourceID string                        `json:"dataSourceId"`
-	Request      *approval.RemoteOptionRequest `json:"request"`
-	Mapping      *approval.RemoteOptionMapping `json:"mapping"`
+	Kind         string                 `json:"kind"`
+	Options      []richFieldOption      `json:"options"`
+	DataSourceID string                 `json:"dataSourceId"`
+	Request      *formapi.Request       `json:"request"`
+	Mapping      *formapi.OptionMapping `json:"mapping"`
+	CodeSet      string                 `json:"codeSet"`
 }
 
 // richDataSource is a form-global, reusable option source referenced by fields
-// through `{ kind: "ref", dataSourceId }`. It shares the approval FieldOption,
-// RemoteOptionRequest and RemoteOptionMapping shapes verbatim — the designer's
-// `{ label, value }`, `{ resource, action, ... }` and `{ labelKey, ... }` are
-// the same wire contracts.
+// through `{ kind: "ref", dataSourceId }`.
 type richDataSource struct {
-	ID      string                        `json:"id"`
-	Kind    string                        `json:"kind"`
-	Options []approval.FieldOption        `json:"options"`
-	Request *approval.RemoteOptionRequest `json:"request"`
-	Mapping *approval.RemoteOptionMapping `json:"mapping"`
+	ID      string                 `json:"id"`
+	Kind    string                 `json:"kind"`
+	Options []richFieldOption      `json:"options"`
+	Request *formapi.Request       `json:"request"`
+	Mapping *formapi.OptionMapping `json:"mapping"`
 }
 
 // isLayoutContainer reports whether a node type is a pure-layout container whose
@@ -160,7 +213,7 @@ func walkRootKeyed(blocks []richBlock, visit func(*richBlock) error) error {
 
 		// A subform is a keyed root node projected as a table; a keyed leaf is
 		// projected as a scalar field. Non-keyed presentation nodes (button,
-		// divider, alert-block, paragraph) bind no value and are skipped.
+		// divider, alert-block, heading, paragraph) bind no value and are skipped.
 		if isKeyed(node) {
 			if err := visit(node); err != nil {
 				return err

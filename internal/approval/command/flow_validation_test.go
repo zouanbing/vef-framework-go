@@ -18,22 +18,6 @@ var builtinInitiatorKinds = map[approval.InitiatorKind]approval.SelectionMode{
 	approval.InitiatorDepartment: approval.SelectionDepartment,
 }
 
-func TestValidateBindingMode(t *testing.T) {
-	t.Parallel()
-
-	t.Run("Valid", func(t *testing.T) {
-		t.Parallel()
-
-		assert.NoError(t, validateBindingMode(approval.BindingStandalone), "Known binding mode should pass")
-	})
-
-	t.Run("Invalid", func(t *testing.T) {
-		t.Parallel()
-
-		assert.ErrorIs(t, validateBindingMode("bogus"), approval.ErrInvalidBindingMode, "Unknown binding mode should be rejected")
-	})
-}
-
 func TestValidateInitiatorRules(t *testing.T) {
 	t.Parallel()
 

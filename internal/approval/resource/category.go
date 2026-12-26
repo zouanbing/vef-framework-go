@@ -1,13 +1,16 @@
 package resource
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/gofiber/fiber/v3"
 
 	"github.com/coldsmirk/vef-framework-go/api"
 	"github.com/coldsmirk/vef-framework-go/approval"
-	"github.com/coldsmirk/vef-framework-go/contextx"
 	"github.com/coldsmirk/vef-framework-go/crud"
 	"github.com/coldsmirk/vef-framework-go/orm"
+	"github.com/coldsmirk/vef-framework-go/result"
 	"github.com/coldsmirk/vef-framework-go/tree"
 )
 
@@ -15,7 +18,9 @@ import (
 type CategoryParams struct {
 	api.P
 
-	ID        string  `json:"id"`
+	ID string `json:"id"`
+	// TenantID is the tenant the category belongs to. An update never moves a
+	// category, whatever is sent.
 	TenantID  string  `json:"tenantId" validate:"required"`
 	Code      string  `json:"code" validate:"required"`
 	Name      string  `json:"name" validate:"required"`
@@ -32,6 +37,9 @@ type CategorySearch struct {
 
 	Name     string `json:"name" search:"contains"`
 	IsActive *bool  `json:"isActive" search:"eq,column=is_active"`
+	// TenantID narrows the read to one tenant's categories; omitted, every
+	// tenant's are read.
+	TenantID string `json:"tenantId" search:"-"`
 }
 
 // CategoryResource handles flow category CRUD using standard apis generics.
@@ -61,93 +69,78 @@ func buildFlowCategoryTree(flatCategories []approval.FlowCategory) []approval.Fl
 	return tree.Build(flatCategories, adapter)
 }
 
-// categoryTenantApplier returns a query applier that scopes category reads to
-// the caller's tenant. Super-admin callers see all tenants; every other caller
-// is confined to their own tenant and fails closed if it has none, preventing
-// cross-tenant data exposure.
-func categoryTenantApplier(resolver approval.PrincipalTenantResolver) func(query orm.SelectQuery, search CategorySearch, ctx fiber.Ctx) error {
-	return func(query orm.SelectQuery, _ CategorySearch, ctx fiber.Ctx) error {
-		// fiber.Ctx.Value reads fasthttp UserValues (Locals), which is where
-		// the principal is stored; ctx.Context() returns the embedded Go
-		// context which does NOT carry Locals.
-		caller, err := resolveCaller(ctx.Context(), resolver, contextx.Principal(ctx))
-		if err != nil {
-			return err
-		}
-
-		scope, err := caller.TenantScopeFilter("")
-		if err != nil {
-			return err
-		}
-
-		if scope != nil {
-			query.Where(func(cb orm.ConditionBuilder) {
-				cb.Equals("tenant_id", *scope)
-			})
-		}
-
-		return nil
-	}
-}
-
-// authorizeCategoryTenant gates a category mutation on tenant ownership:
-// super-admin callers pass, every other caller must be authorized for the
-// entity's tenant. Mirrors authorizeDelegationOwner and collapses the
-// byte-identical Update/Delete pre-hook bodies into one place. The resolver is
-// passed in because the pre-hooks close over it rather than reading a field.
-func authorizeCategoryTenant(ctx fiber.Ctx, resolver approval.PrincipalTenantResolver, entityTenantID string) error {
-	principal := contextx.Principal(ctx)
-	if approval.IsSuperAdmin(principal) {
+// applyCategoryTenant narrows a category read to the tenant the search names.
+// Flow categories are managed across tenants, gated by permission, so a read
+// naming no tenant covers every tenant.
+func applyCategoryTenant(query orm.SelectQuery, search CategorySearch, _ fiber.Ctx) error {
+	if search.TenantID == "" {
 		return nil
 	}
 
-	caller, err := resolveCaller(ctx.Context(), resolver, principal)
-	if err != nil {
-		return err
-	}
+	query.Where(func(cb orm.ConditionBuilder) {
+		cb.Equals("tenant_id", search.TenantID)
+	})
 
-	return caller.Authorize(entityTenantID)
+	return nil
 }
 
-// NewCategoryResource creates a new category resource with standard CRUD operations.
-func NewCategoryResource(tenantResolver approval.PrincipalTenantResolver) api.Resource {
-	tenantApplier := categoryTenantApplier(tenantResolver)
+// requireParentInTenant rejects placing a category of tenantID under a parent
+// that is missing or owned by another tenant, with ErrCategoryNotFound either
+// way so the answer reveals nothing about other tenants. A tree never spans
+// tenants: one tenant's categories would otherwise surface under another's.
+func requireParentInTenant(ctx context.Context, db orm.DB, parentID *string, tenantID string) error {
+	if parentID == nil || *parentID == "" {
+		return nil
+	}
 
+	var parent approval.FlowCategory
+
+	parent.ID = *parentID
+
+	if err := db.NewSelect().
+		Model(&parent).
+		Select("tenant_id").
+		WherePK().
+		Scan(ctx); err != nil {
+		if result.IsRecordNotFound(err) {
+			return approval.ErrCategoryNotFound
+		}
+
+		return fmt.Errorf("load parent category: %w", err)
+	}
+
+	if parent.TenantID != tenantID {
+		return approval.ErrCategoryNotFound
+	}
+
+	return nil
+}
+
+// NewCategoryResource creates a new category resource with standard CRUD
+// operations. Categories are managed across tenants, each operation gated by its
+// permission; a tree never spans tenants and a category never changes tenant.
+func NewCategoryResource() api.Resource {
 	return &CategoryResource{
 		Resource: api.NewRPCResource("approval/category"),
 		FindTree: crud.NewFindTree[approval.FlowCategory, CategorySearch](buildFlowCategoryTree).
 			RequiredPermission("approval.category.query").
-			WithQueryApplier(tenantApplier, crud.QueryBase),
+			WithQueryApplier(applyCategoryTenant, crud.QueryBase),
 		Create: crud.NewCreate[approval.FlowCategory, CategoryParams]().
 			RequiredPermission("approval.category.create").
-			WithPreCreate(func(model *approval.FlowCategory, _ *CategoryParams, _ orm.InsertQuery, ctx fiber.Ctx, _ orm.DB) error {
-				caller, err := resolveCaller(ctx.Context(), tenantResolver, contextx.Principal(ctx))
-				if err != nil {
-					return err
-				}
-
-				// Non-super-admin callers can only create categories for their own
-				// tenant: ResolveWriteTenant ignores the client-submitted tenant and
-				// stamps the caller's own (failing closed if it has none), while
-				// super-admins keep the requested tenant.
-				tenant, err := caller.ResolveWriteTenant(model.TenantID)
-				if err != nil {
-					return err
-				}
-
-				model.TenantID = tenant
-
-				return nil
+			WithPreCreate(func(model *approval.FlowCategory, _ *CategoryParams, _ orm.InsertQuery, ctx fiber.Ctx, db orm.DB) error {
+				return requireParentInTenant(ctx.Context(), db, model.ParentID, model.TenantID)
 			}),
 		Update: crud.NewUpdate[approval.FlowCategory, CategoryParams]().
 			RequiredPermission("approval.category.update").
-			WithPreUpdate(func(oldModel, _ *approval.FlowCategory, _ *CategoryParams, _ orm.UpdateQuery, ctx fiber.Ctx, _ orm.DB) error {
-				return authorizeCategoryTenant(ctx, tenantResolver, oldModel.TenantID)
+			WithPreUpdate(func(oldModel, newModel *approval.FlowCategory, _ *CategoryParams, _ orm.UpdateQuery, ctx fiber.Ctx, db orm.DB) error {
+				// A category never changes tenant: the params carry a TenantID
+				// that the merge would otherwise write, moving the category — and
+				// the flows under it — into another tenant.
+				newModel.TenantID = oldModel.TenantID
+
+				return requireParentInTenant(ctx.Context(), db, newModel.ParentID, oldModel.TenantID)
 			}),
 		Delete: crud.NewDelete[approval.FlowCategory]().
-			RequiredPermission("approval.category.delete").
-			WithPreDelete(func(model *approval.FlowCategory, _ orm.DeleteQuery, ctx fiber.Ctx, _ orm.DB) error {
-				return authorizeCategoryTenant(ctx, tenantResolver, model.TenantID)
-			}),
+			RequiredPermission("approval.category.delete"),
 	}
 }

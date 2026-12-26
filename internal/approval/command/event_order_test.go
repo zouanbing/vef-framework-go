@@ -2,13 +2,16 @@ package command_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/stretchr/testify/suite"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/contextx"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/binding"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/command"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/internal/eventtest"
 	"github.com/coldsmirk/vef-framework-go/internal/testx"
@@ -41,6 +44,7 @@ type EventOrderTestSuite struct {
 	autoComplete *FlowFixture
 	allOf        *FlowFixture
 	anyOf        *FlowFixture
+	thenNobody   *FlowFixture
 
 	start   cqrs.Handler[command.StartInstanceCmd, *approval.Instance]
 	approve cqrs.Handler[command.ApproveTaskCmd, cqrs.Unit]
@@ -51,6 +55,7 @@ func (s *EventOrderTestSuite) SetupSuite() {
 	s.autoComplete = deployAndPublishFlow(s.T(), s.ctx, s.db, "order-auto", simpleFlowDef())
 	s.allOf = deployAndPublishFlow(s.T(), s.ctx, s.db, "order-all", approvalFlowDef())
 	s.anyOf = deployAndPublishFlow(s.T(), s.ctx, s.db, "order-any", eventOrderAnyPassFlowDef())
+	s.thenNobody = deployAndPublishFlow(s.T(), s.ctx, s.db, "order-nobody", eventOrderThenNobodyFlowDef())
 
 	eng := buildTestEngine(s.db)
 	taskSvc, nodeSvc, validSvc := buildTestServices(eng)
@@ -58,7 +63,7 @@ func (s *EventOrderTestSuite) SetupSuite() {
 
 	s.start = wrapWithBusAndDB(s.db, s.bus, command.NewStartInstanceHandler(
 		s.db, eng, &MockInstanceNoGenerator{}, validSvc,
-		binding.NewNoopRefProvider(),
+		nil,
 		binding.NewProjector(binding.NewIdentityResolver(), binding.NewWriter(), nil),
 		nil,
 	))
@@ -102,6 +107,50 @@ func eventOrderAnyPassFlowDef() approval.FlowDefinition {
 			{ID: "e2", Source: "approval-1", Target: "end-1"},
 		},
 	}
+}
+
+// eventOrderThenNobodyFlowDef builds start → approval(user-1) → approval(no
+// assignee) → end, so approving the first node makes the engine reject at the
+// second within the same action.
+func eventOrderThenNobodyFlowDef() approval.FlowDefinition {
+	return approval.FlowDefinition{
+		Nodes: []approval.NodeDefinition{
+			{ID: "start-1", Kind: approval.NodeStart, Data: mustMarshal(approval.StartNodeData{Name: "开始"})},
+			{
+				ID:   "approval-1",
+				Kind: approval.NodeApproval,
+				Data: mustMarshal(approval.ApprovalNodeData{
+					Name:      "初审",
+					Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"user-1"}, SortOrder: 1}},
+				}),
+			},
+			{ID: "approval-2", Kind: approval.NodeApproval, Data: mustMarshal(approval.ApprovalNodeData{Name: "复审"})},
+			{ID: "end-1", Kind: approval.NodeEnd, Data: mustMarshal(approval.EndNodeData{Name: "结束"})},
+		},
+		Edges: []approval.EdgeDefinition{
+			{ID: "e1", Source: "start-1", Target: "approval-1"},
+			{ID: "e2", Source: "approval-1", Target: "approval-2"},
+			{ID: "e3", Source: "approval-2", Target: "end-1"},
+		},
+	}
+}
+
+// loggedActions returns the instance's action logs in the order the admin log
+// list shows them.
+func (s *EventOrderTestSuite) loggedActions(instanceID string) []approval.ActionType {
+	var logs []approval.ActionLog
+
+	s.Require().NoError(s.db.NewSelect().Model(&logs).
+		Where(func(cb orm.ConditionBuilder) { cb.Equals("instance_id", instanceID) }).
+		OrderBy("created_at", "id").
+		Scan(s.ctx), "Should load the action logs")
+
+	actions := make([]approval.ActionType, len(logs))
+	for i := range logs {
+		actions[i] = logs[i].Action
+	}
+
+	return actions
 }
 
 // capturedTypes returns the event types the bus has seen, in publication order.
@@ -207,6 +256,29 @@ func (s *EventOrderTestSuite) TestApprovalPrecedesCompletion() {
 	)
 }
 
+// TestApprovalIsLoggedBeforeItsConsequence covers the audit trail of an
+// approval that leads to a node with no approver: the person's decision is
+// listed ahead of the system rejection it triggered.
+func (s *EventOrderTestSuite) TestApprovalIsLoggedBeforeItsConsequence() {
+	instance := s.startOn("order-nobody-flow", "applicant-nobody")
+
+	_, err := s.approve.Handle(s.ctx, command.ApproveTaskCmd{
+		TaskID:   s.pendingTaskID(instance.ID, "user-1"),
+		Operator: approval.UserInfo{ID: "user-1", Name: "user-1"},
+		Opinion:  "ok",
+		Caller:   approval.SystemCaller,
+	})
+	s.Require().NoError(err, "Approval should succeed")
+
+	s.Require().NoError(s.db.NewSelect().Model(instance).WherePK().Scan(s.ctx), "Instance should reload")
+	s.Assert().Equal(approval.InstanceRejected, instance.Status, "The node without an approver should reject the instance")
+	s.Assert().Equal(
+		[]approval.ActionType{approval.ActionSubmit, approval.ActionApprove, approval.ActionExecute},
+		s.loggedActions(instance.ID),
+		"The logs should read in the order things happened",
+	)
+}
+
 // TestCancellationPrecedesCompletion covers the three-fact action: one approval
 // satisfies an any-rule node, which cancels the peer's task and then completes
 // the instance. The cancellation is emitted by the node service and the
@@ -252,4 +324,120 @@ func (s *EventOrderTestSuite) TestRejectionPrecedesCompletion() {
 		approval.EventTypeTaskCanceled,
 		approval.EventTypeInstanceCompleted,
 	)
+}
+
+func (s *EventOrderTestSuite) TestAnnotationPublication() {
+	for _, tc := range []struct {
+		action approval.ActionType
+		event  string
+	}{
+		{approval.ActionApprove, approval.EventTypeTaskApproved},
+		{approval.ActionHandle, approval.EventTypeTaskHandled},
+		{approval.ActionReject, approval.EventTypeTaskRejected},
+		{approval.ActionTransfer, approval.EventTypeTaskTransferred},
+		{approval.ActionRollback, approval.EventTypeInstanceReturned},
+	} {
+		s.Run(string(tc.action), func() {
+			code := "draft-" + string(tc.action)
+			def := approvalFlowDef()
+			assignees := []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"writer"}}}
+
+			def.Nodes[1].Data = mustMarshal(
+				approval.ApprovalNodeData{Name: "Review", Assignees: assignees, IsRollbackAllowed: new(true), RollbackType: approval.RollbackStart, IsTransferAllowed: new(true)},
+			)
+			if tc.action == approval.ActionHandle {
+				def.Nodes[1].Kind = approval.NodeHandle
+				def.Nodes[1].Data = mustMarshal(approval.HandleNodeData{Name: "Handle", Assignees: assignees})
+			}
+
+			fixture := deployAndPublishFlow(s.T(), s.ctx, s.db, code, def)
+			inst := s.startOn(code+"-flow", "author")
+			taskID := s.pendingTaskID(inst.ID, "writer")
+			actor := approval.UserInfo{ID: "writer", Name: "Reviewer"}
+			eng := buildTestEngine(s.db)
+			tasks, _, valid := buildTestServices(eng)
+			instances := service.NewInstanceService(nil)
+			editor := service.NewAnnotationEditor(tasks, instances, nil)
+
+			var ids []string
+			for _, content := range []string{"First note", "Second note"} {
+				note, err := editor.Save(s.ctx, s.db, approval.SaveAnnotationInput{TaskID: taskID, Content: content, Operator: actor, Caller: approval.SystemCaller})
+				s.Require().NoError(err, "The task owner can draft a note")
+
+				ids = append(ids, note.ID)
+			}
+
+			decide := func(ctx context.Context) error {
+				switch tc.action {
+				case approval.ActionApprove, approval.ActionHandle:
+					_, err := s.approve.Handle(ctx, command.ApproveTaskCmd{TaskID: taskID, Operator: actor, Caller: approval.SystemCaller})
+
+					return err
+				case approval.ActionReject:
+					_, err := s.reject.Handle(ctx, command.RejectTaskCmd{TaskID: taskID, Operator: actor, Caller: approval.SystemCaller})
+
+					return err
+				case approval.ActionTransfer:
+					h := wrapWithBusAndDB(s.db, s.bus, command.NewTransferTaskHandler(s.db, tasks, valid, nil, nil, nil))
+					_, err := h.Handle(ctx, command.TransferTaskCmd{TaskID: taskID, TransferToID: "next-writer", Operator: actor, Caller: approval.SystemCaller})
+
+					return err
+
+				default:
+					h := wrapWithBusAndDB(s.db, s.bus, command.NewRollbackTaskHandler(s.db, tasks, instances, valid, eng, nil))
+					_, err := h.Handle(ctx, command.RollbackTaskCmd{TaskID: taskID, TargetNodeID: fixture.NodeIDs["start-1"], Operator: actor, Caller: approval.SystemCaller})
+
+					return err
+				}
+			}
+			veto := errors.New("caller rolled back")
+			err := s.db.RunInTx(s.ctx, func(ctx context.Context, tx orm.DB) error {
+				if err := decide(contextx.SetDB(ctx, tx)); err != nil {
+					return err
+				}
+
+				return veto
+			})
+			s.Require().ErrorIs(err, veto, "The outer transaction should veto the action after publication")
+
+			for _, id := range ids {
+				requireNoteStatus(s.T(), s.ctx, s.db, id, approval.AnnotationDraft)
+			}
+
+			s.bus.Reset()
+			err = s.db.RunInTx(s.ctx, func(ctx context.Context, tx orm.DB) error { return decide(contextx.SetDB(ctx, tx)) })
+			s.Require().NoError(err, "A committed decision should publish its drafts")
+			s.requireEmittedInOrder(approval.EventTypeAnnotationPublished, tc.event)
+			event := s.bus.CapturedByType(approval.EventTypeAnnotationPublished)[0].(*approval.AnnotationPublishedEvent)
+			s.ElementsMatch(ids, event.AnnotationIDs, "One publication reports every draft")
+			s.Equal(inst.ID, event.InstanceID, "Event should identify the instance")
+			s.Equal(&taskID, event.TaskID, "Event should identify the decided task")
+			s.Equal(actor, event.Author, "Event should record the decision author")
+
+			for _, id := range ids {
+				requireNoteStatus(s.T(), s.ctx, s.db, id, approval.AnnotationPublished)
+			}
+
+			if tc.action == approval.ActionRollback {
+				response, err := editor.Save(
+					s.ctx,
+					s.db,
+					approval.SaveAnnotationInput{ParentID: ids[0], Resolution: new(approval.ResolutionAddressed), Operator: inst.Applicant(), Caller: approval.SystemCaller},
+				)
+				s.Require().NoError(err, "The returned applicant can acknowledge a published note")
+				s.Nil(response.TaskID, "Responses have no task")
+				s.Nil(response.VisitID, "Responses have no decision visit")
+				s.Equal(fixture.NodeIDs["start-1"], response.NodeID, "The response belongs to the start node")
+				s.bus.Reset()
+				h := wrapWithBusAndDB(s.db, s.bus, command.NewResubmitInstanceHandler(s.db, eng, valid, instances, nil, nil))
+				_, err = h.Handle(s.ctx, command.ResubmitInstanceCmd{InstanceID: inst.ID, Operator: inst.Applicant(), Caller: approval.SystemCaller})
+				s.Require().NoError(err, "Resubmission should publish responses")
+				s.requireEmittedInOrder(approval.EventTypeAnnotationPublished, approval.EventTypeInstanceResubmitted)
+				published := s.bus.CapturedByType(approval.EventTypeAnnotationPublished)[0].(*approval.AnnotationPublishedEvent)
+				s.Nil(published.TaskID, "Response publication carries no decision task")
+				s.Equal([]string{response.ID}, published.AnnotationIDs, "Only the response draft should publish")
+				requireNoteStatus(s.T(), s.ctx, s.db, response.ID, approval.AnnotationPublished)
+			}
+		})
+	}
 }

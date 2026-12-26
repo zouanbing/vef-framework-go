@@ -8,6 +8,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/contextx"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/behavior"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/engine"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
@@ -22,6 +23,7 @@ type ReassignTaskCmd struct {
 
 // ReassignTaskHandler handles the ReassignTaskCmd command.
 type ReassignTaskHandler struct {
+	handovers    approval.HandoverResolver
 	db           orm.DB
 	taskSvc      *service.TaskService
 	userResolver approval.UserInfoResolver
@@ -31,9 +33,9 @@ type ReassignTaskHandler struct {
 func NewReassignTaskHandler(
 	db orm.DB,
 	taskSvc *service.TaskService,
-	userResolver approval.UserInfoResolver,
+	userResolver approval.UserInfoResolver, handovers approval.HandoverResolver,
 ) *ReassignTaskHandler {
-	return &ReassignTaskHandler{db: db, taskSvc: taskSvc, userResolver: userResolver}
+	return &ReassignTaskHandler{handovers: handovers, db: db, taskSvc: taskSvc, userResolver: userResolver}
 }
 
 func (h *ReassignTaskHandler) Handle(ctx context.Context, cmd ReassignTaskCmd) (cqrs.Unit, error) {
@@ -59,6 +61,10 @@ func (h *ReassignTaskHandler) Handle(ctx context.Context, cmd ReassignTaskCmd) (
 		return cqrs.Unit{}, approval.ErrInvalidTransferTarget
 	}
 
+	if err := engine.NewActorResolution(instance, node, h.handovers).CheckPicks(ctx, []string{newAssigneeID}, h.userResolver); err != nil {
+		return cqrs.Unit{}, err
+	}
+
 	duplicate, err := hasActiveTaskForAssignee(ctx, db, task.InstanceID, task.NodeID, newAssigneeID)
 	if err != nil {
 		return cqrs.Unit{}, fmt.Errorf("query reassignment target active task: %w", err)
@@ -82,6 +88,10 @@ func (h *ReassignTaskHandler) Handle(ctx context.Context, cmd ReassignTaskCmd) (
 		}).
 		Exec(ctx); err != nil {
 		return cqrs.Unit{}, fmt.Errorf("update task assignee: %w", err)
+	}
+
+	if err := h.taskSvc.DiscardTaskDrafts(ctx, db, task.ID); err != nil {
+		return cqrs.Unit{}, err
 	}
 
 	actionLog := cmd.Operator.NewActionLog(task.InstanceID, approval.ActionReassign)

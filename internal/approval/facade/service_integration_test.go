@@ -59,7 +59,7 @@ type CountingInstanceNoGenerator struct {
 	counter atomic.Int64
 }
 
-func (g *CountingInstanceNoGenerator) Generate(_ context.Context, flowCode string) (string, error) {
+func (g *CountingInstanceNoGenerator) Generate(_ context.Context, _, flowCode string) (string, error) {
 	return fmt.Sprintf("%s-%04d", flowCode, g.counter.Add(1)), nil
 }
 
@@ -146,15 +146,12 @@ func (s *ServiceIntegrationTestSuite) publishFlow(code, categoryID string) strin
 		Code:                   code,
 		Name:                   code,
 		CategoryID:             categoryID,
-		BindingMode:            approval.BindingStandalone,
 		IsAllInitiationAllowed: true,
-		Caller:                 caller,
 	})
 	s.Require().NoError(err, "Should create flow %s", code)
 
 	version, err := cqrs.Send[command.DeployFlowCmd, *approval.FlowVersion](s.ctx, s.bus, command.DeployFlowCmd{
-		FlowID:      flow.ID,
-		StorageMode: approval.StorageJSON,
+		FlowID: flow.ID,
 		FlowDefinition: approval.FlowDefinition{
 			Nodes: []approval.NodeDefinition{
 				{ID: "start-1", Kind: approval.NodeStart, Data: mustMarshal(approval.StartNodeData{Name: "Start"})},
@@ -172,14 +169,12 @@ func (s *ServiceIntegrationTestSuite) publishFlow(code, categoryID string) strin
 				{ID: "edge-2", Source: "approval-1", Target: "end-1"},
 			},
 		},
-		Caller: caller,
 	})
 	s.Require().NoError(err, "Should deploy flow %s", code)
 
 	_, err = cqrs.Send[command.PublishVersionCmd, cqrs.Unit](s.ctx, s.bus, command.PublishVersionCmd{
 		VersionID:  version.ID,
 		OperatorID: "admin",
-		Caller:     caller,
 	})
 	s.Require().NoError(err, "Should publish flow %s", code)
 
@@ -193,7 +188,7 @@ func (s *ServiceIntegrationTestSuite) setFlowActive(code string, active bool) {
 	s.Require().NoError(err, "Should load flow %s", code)
 
 	_, err = cqrs.Send[command.ToggleFlowActiveCmd, cqrs.Unit](s.ctx, s.bus, command.ToggleFlowActiveCmd{
-		FlowID: flow.ID, IsActive: active, Caller: caller,
+		FlowID: flow.ID, IsActive: active,
 	})
 	s.Require().NoError(err, "Should toggle flow %s", code)
 }

@@ -6,20 +6,6 @@ import (
 	"fmt"
 )
 
-// BindingMode represents the mode of binding with business data.
-// It defines how the approval workflow stores and associates form data.
-type BindingMode string
-
-const (
-	BindingStandalone BindingMode = "standalone" // Standalone: form data is stored in the approval workflow's own table
-	BindingBusiness   BindingMode = "business"   // Business: links to existing business data table
-)
-
-// IsValid checks if the BindingMode is a valid value.
-func (m BindingMode) IsValid() bool {
-	return m == BindingStandalone || m == BindingBusiness
-}
-
 // VersionStatus represents the status of a flow version.
 type VersionStatus string
 
@@ -40,32 +26,6 @@ const (
 	InitiatorRole       InitiatorKind = "role"
 	InitiatorDepartment InitiatorKind = "department"
 )
-
-// StorageMode represents the storage mode of form data at the FlowVersion level.
-// It determines the physical storage location and format of form data, chosen
-// when the version is created at deploy and fixed for the version's lifetime.
-// This is different from BindingMode (Flow-level), which controls how the workflow integrates with business systems.
-//
-// Usage scenarios:
-//   - JSON mode: Flexible schema, suitable for frequently changing form fields, limited query capabilities
-//   - Table mode: Structured storage, suitable for complex queries and data analysis, requires predefined schema
-type StorageMode string
-
-const (
-	// StorageJSON stores form data in the apv_instance.form_data JSONB column.
-	StorageJSON StorageMode = "json"
-	// StorageTable stores form data in dedicated physical tables generated per
-	// published version: one main projection table plus one child table per
-	// detail-table field. The apv_instance.form_data JSONB column is still
-	// populated so existing read paths keep working; the physical tables are
-	// the structured, queryable projection.
-	StorageTable StorageMode = "table"
-)
-
-// IsValid reports whether the storage mode is one of the defined values.
-func (m StorageMode) IsValid() bool {
-	return m == StorageJSON || m == StorageTable
-}
 
 // NodeKind represents the kind of a flow node.
 // It defines the different types of nodes that can exist in a workflow.
@@ -132,7 +92,11 @@ func (r PassRule) IsValid() bool {
 type EmptyAssigneeAction string
 
 const (
-	EmptyAssigneeAutoPass          EmptyAssigneeAction = "auto_pass"
+	EmptyAssigneeAutoPass EmptyAssigneeAction = "auto_pass"
+	// EmptyAssigneeAutoReject rejects the instance when the node resolves
+	// nobody. Approval nodes only: a handle node does work rather than decide,
+	// so deploy refuses it there.
+	EmptyAssigneeAutoReject        EmptyAssigneeAction = "auto_reject"
 	EmptyAssigneeTransferAdmin     EmptyAssigneeAction = "transfer_admin"
 	EmptyAssigneeTransferSuperior  EmptyAssigneeAction = "transfer_superior"
 	EmptyAssigneeTransferApplicant EmptyAssigneeAction = "transfer_applicant"
@@ -142,8 +106,8 @@ const (
 // IsValid reports whether the empty-assignee action is one of the defined values.
 func (a EmptyAssigneeAction) IsValid() bool {
 	switch a {
-	case EmptyAssigneeAutoPass, EmptyAssigneeTransferAdmin, EmptyAssigneeTransferSuperior,
-		EmptyAssigneeTransferApplicant, EmptyAssigneeTransferSpecified:
+	case EmptyAssigneeAutoPass, EmptyAssigneeAutoReject, EmptyAssigneeTransferAdmin,
+		EmptyAssigneeTransferSuperior, EmptyAssigneeTransferApplicant, EmptyAssigneeTransferSpecified:
 		return true
 	default:
 		return false
@@ -296,11 +260,12 @@ const (
 	InstanceWithdrawn  InstanceStatus = "withdrawn"
 	InstanceReturned   InstanceStatus = "returned"
 	InstanceTerminated InstanceStatus = "terminated"
+	InstanceVoided     InstanceStatus = "voided"
 )
 
 func (s InstanceStatus) String() string { return string(s) }
 func (s InstanceStatus) IsFinal() bool {
-	return s == InstanceApproved || s == InstanceRejected || s == InstanceTerminated
+	return s == InstanceApproved || s == InstanceRejected || s == InstanceTerminated || s == InstanceVoided
 }
 
 // TaskStatus represents the status of an approval task.
@@ -367,9 +332,11 @@ const (
 	ActionRollback       ActionType = "rollback"
 	ActionAddAssignee    ActionType = "add_assignee"
 	ActionRemoveAssignee ActionType = "remove_assignee"
-	ActionExecute        ActionType = "execute"   // System execution action
-	ActionResubmit       ActionType = "resubmit"  // Resubmit a returned instance
-	ActionReassign       ActionType = "reassign"  // Admin reassigned task to a different user
+	ActionExecute        ActionType = "execute"  // System execution action
+	ActionResubmit       ActionType = "resubmit" // Resubmit a returned instance
+	ActionHandover       ActionType = "handover"
+	ActionReassign       ActionType = "reassign" // Admin reassigned task to a different user
+	ActionVoid           ActionType = "void"
 	ActionTerminate      ActionType = "terminate" // Admin force-terminated an instance
 	ActionAddCC          ActionType = "add_cc"    // Participant added CC recipients
 )
@@ -403,12 +370,20 @@ func (t CCTiming) IsValid() bool {
 type FieldKind string
 
 const (
-	FieldInput    FieldKind = "input"
-	FieldTextarea FieldKind = "textarea"
-	FieldSelect   FieldKind = "select"
-	FieldNumber   FieldKind = "number"
-	FieldDate     FieldKind = "date"
-	FieldUpload   FieldKind = "upload"
+	FieldInput     FieldKind = "input"
+	FieldTextarea  FieldKind = "textarea"
+	FieldSelect    FieldKind = "select"
+	FieldNumber    FieldKind = "number"
+	FieldDate      FieldKind = "date"
+	FieldDatetime  FieldKind = "datetime"
+	FieldDateRange FieldKind = "daterange"
+	FieldUpload    FieldKind = "upload"
+	// FieldBoolean holds a JSON true or false (a switch or a single checkbox).
+	// An unanswered boolean is false: start, resubmit and form edits store
+	// false for an absent or null value, so conditions and storage never see
+	// a third state. IsRequired on a boolean means it must be true — the
+	// "I confirm" checkbox — since false is an answer, not an empty value.
+	FieldBoolean FieldKind = "boolean"
 	// FieldTable is a single-level detail table: its value is a list of rows,
 	// each row an object keyed by the field's Columns. Columns must not nest
 	// another table — approval forms are applications, not data models; deep
@@ -419,15 +394,88 @@ const (
 // IsValid reports whether the field kind is one of the defined values.
 func (k FieldKind) IsValid() bool {
 	switch k {
-	case FieldInput, FieldTextarea, FieldSelect, FieldNumber, FieldDate, FieldUpload, FieldTable:
+	case FieldInput, FieldTextarea, FieldSelect, FieldNumber,
+		FieldDate, FieldDatetime, FieldDateRange, FieldUpload, FieldBoolean, FieldTable:
 		return true
 	default:
 		return false
 	}
 }
 
+// FormDevice is a device a form is designed for.
+type FormDevice string
+
+const (
+	FormDevicePC     FormDevice = "pc"
+	FormDeviceMobile FormDevice = "mobile"
+)
+
+// IsValid reports whether the device is one of the defined values.
+func (d FormDevice) IsValid() bool {
+	return d == FormDevicePC || d == FormDeviceMobile
+}
+
+// DateGranularity specifies the calendar granularity of a FieldDate or
+// FieldDateRange field. An empty granularity defaults to DateGranularityDay.
+type DateGranularity string
+
+const (
+	DateGranularityYear    DateGranularity = "year"
+	DateGranularityQuarter DateGranularity = "quarter"
+	DateGranularityMonth   DateGranularity = "month"
+	DateGranularityDay     DateGranularity = "day"
+)
+
+// IsValid reports whether the granularity is one of the defined values.
+func (g DateGranularity) IsValid() bool {
+	switch g {
+	case DateGranularityYear, DateGranularityQuarter, DateGranularityMonth, DateGranularityDay:
+		return true
+	default:
+		return false
+	}
+}
+
+// Effective returns the granularity, resolving an omitted value to day.
+func (g DateGranularity) Effective() DateGranularity {
+	if g == "" {
+		return DateGranularityDay
+	}
+
+	return g
+}
+
+// FormatLabel returns the canonical string pattern for this granularity,
+// used in validation diagnostics.
+func (g DateGranularity) FormatLabel() string {
+	switch g.Effective() {
+	case DateGranularityYear:
+		return "YYYY"
+	case DateGranularityQuarter:
+		return "YYYY-Qn"
+	case DateGranularityMonth:
+		return "YYYY-MM"
+	default:
+		return "YYYY-MM-DD"
+	}
+}
+
+// MaxLength returns the fixed character length for non-day granularities stored
+// in a VARCHAR column (4 for year, 7 for quarter/month), or 0 for day (which
+// projects to a DATE column rather than VARCHAR).
+func (g DateGranularity) MaxLength() int {
+	switch g.Effective() {
+	case DateGranularityYear:
+		return 4
+	case DateGranularityQuarter, DateGranularityMonth:
+		return 7
+	default:
+		return 0
+	}
+}
+
 // ColumnDataType is the dialect-independent logical column type a form field
-// materializes into when the flow version's StorageMode is StorageTable. The
+// materializes into when its flow has table storage (see FormStorage). The
 // form designer infers it from the widget (and lets the user override the few
 // ambiguous ones); the storage layer maps it to a concrete SQL type per dialect.
 //
@@ -474,34 +522,16 @@ const (
 	// time to populate the control, and at display time to render a stored
 	// value as its label.
 	OptionSourceRemote OptionSourceKind = "remote"
+	// OptionSourceCodeSet reads a host data dictionary (a mold code set): the
+	// form runtime loads it to populate the control, a consumer translates a
+	// stored value through the host's CodeSetResolver, and a submitted value is
+	// checked against the dictionary when the host registers a CodeSetLoader.
+	OptionSourceCodeSet OptionSourceKind = "codeSet"
 )
 
 // IsValid reports whether the option source kind is one of the defined values.
 func (k OptionSourceKind) IsValid() bool {
-	return k == OptionSourceRemote
-}
-
-// DynamicParamKind classifies a remote option request's parameter: a value the
-// designer typed, or an expression the form runtime evaluates against the live
-// form before the request is issued.
-type DynamicParamKind string
-
-const (
-	// DynamicParamLiteral is a fixed value, identical for every evaluation.
-	DynamicParamLiteral DynamicParamKind = "literal"
-	// DynamicParamExpression is bound to the form's current values — what makes
-	// a cascading select work ("the wards of the department picked above").
-	DynamicParamExpression DynamicParamKind = "expression"
-)
-
-// IsValid reports whether the dynamic parameter kind is one of the defined values.
-func (k DynamicParamKind) IsValid() bool {
-	switch k {
-	case DynamicParamLiteral, DynamicParamExpression:
-		return true
-	default:
-		return false
-	}
+	return k == OptionSourceRemote || k == OptionSourceCodeSet
 }
 
 // TimeoutAction represents the action to take when a task times out.
@@ -539,4 +569,9 @@ const (
 // IsValid reports whether the permission is one of the defined values.
 func (p Permission) IsValid() bool {
 	return p == PermissionVisible || p == PermissionEditable || p == PermissionHidden || p == PermissionRequired
+}
+
+// IsWritable reports whether the permission lets its holder fill the field in.
+func (p Permission) IsWritable() bool {
+	return p == PermissionEditable || p == PermissionRequired
 }

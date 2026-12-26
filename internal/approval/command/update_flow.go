@@ -3,12 +3,12 @@ package command
 import (
 	"context"
 	"fmt"
-	"reflect"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/calendar"
 	"github.com/coldsmirk/vef-framework-go/contextx"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/behavior"
-	"github.com/coldsmirk/vef-framework-go/internal/approval/binding"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/strategy"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
@@ -25,19 +25,19 @@ type UpdateFlowCmd struct {
 	Icon                   *string
 	Description            *string
 	Labels                 map[string]string
-	BindingMode            approval.BindingMode
-	BusinessBinding        *approval.BusinessBindingConfig
 	AdminUserIDs           []string
 	IsAllInitiationAllowed bool
 	InstanceTitleTemplate  string
 	Initiators             []shared.CreateFlowInitiatorCmd
-	Caller                 approval.CallerContext
+	VoidPolicy             approval.VoidPolicy
+	VoidFlowCode           *string
+	InitiationWindow       *calendar.WindowRule
 }
 
 // UpdateFlowHandler handles the UpdateFlowCmd command.
 type UpdateFlowHandler struct {
-	db               orm.DB
-	bindingValidator *binding.ConfigValidator
+	business *business.Registry
+	db       orm.DB
 	// initiatorKinds is the boot-registered initiator vocabulary with the
 	// input each kind requires. Save-time validation accepts exactly this set,
 	// so a host kind registered through vef.ProvideApprovalInitiatorResolver
@@ -46,11 +46,14 @@ type UpdateFlowHandler struct {
 }
 
 // NewUpdateFlowHandler creates a new UpdateFlowHandler.
-func NewUpdateFlowHandler(db orm.DB, bindingValidator *binding.ConfigValidator, initiators *strategy.CompositeInitiatorResolver) *UpdateFlowHandler {
+func NewUpdateFlowHandler(
+	db orm.DB,
+	initiators *strategy.CompositeInitiatorResolver,
+	registry *business.Registry,
+) *UpdateFlowHandler {
 	return &UpdateFlowHandler{
-		db:               db,
-		bindingValidator: bindingValidator,
-		initiatorKinds:   shared.SelectionIndex(initiators.Descriptors()),
+		db: db, business: registry,
+		initiatorKinds: shared.SelectionIndex(initiators.Descriptors()),
 	}
 }
 
@@ -72,15 +75,18 @@ func (h *UpdateFlowHandler) Handle(ctx context.Context, cmd UpdateFlowCmd) (*app
 		return nil, fmt.Errorf("query flow: %w", err)
 	}
 
-	if err := cmd.Caller.Authorize(flow.TenantID); err != nil {
-		return nil, approval.ErrFlowNotFound
-	}
-
 	if err := validateInstanceTitleTemplate(cmd.InstanceTitleTemplate); err != nil {
 		return nil, err
 	}
 
-	if err := validateBindingMode(cmd.BindingMode); err != nil {
+	// A flow created before its kind declared a code, or before codes were
+	// checked, may break the rule; saving it must not carry that on.
+	if err := h.business.CheckFlowIdentity(flow.Code, flow.BusinessKind); err != nil {
+		return nil, err
+	}
+
+	policy, err := normalizeVoidPolicy(ctx, db, h.business, flow.TenantID, flow.Code, flow.BusinessKind, cmd.VoidPolicy, cmd.VoidFlowCode)
+	if err != nil {
 		return nil, err
 	}
 
@@ -88,32 +94,23 @@ func (h *UpdateFlowHandler) Handle(ctx context.Context, cmd UpdateFlowCmd) (*app
 		return nil, err
 	}
 
-	if err := validateFlowLabels(cmd.Labels); err != nil {
-		return nil, err
-	}
-
-	businessBinding, err := binding.NormalizeConfig(cmd.BindingMode, cmd.BusinessBinding)
-	if err != nil {
-		return nil, err
-	}
-
-	cmd.BusinessBinding = businessBinding
-	bindingChanged := flow.BindingMode != cmd.BindingMode || !reflect.DeepEqual(flow.BusinessBinding, businessBinding)
-
-	// Published versions own immutable binding snapshots, so changing the flow
-	// only affects the next deployed version and cannot redirect live instances.
-	if bindingChanged && businessBinding != nil {
-		if err := h.bindingValidator.ValidateSchema(ctx, businessBinding); err != nil {
+	if cmd.InitiationWindow != nil {
+		if err := cmd.InitiationWindow.Validate(); err != nil {
 			return nil, err
 		}
 	}
 
+	if err := validateFlowLabels(cmd.Labels); err != nil {
+		return nil, err
+	}
+
+	flow.VoidPolicy = policy
+	flow.VoidFlowCode = cmd.VoidFlowCode
+	flow.InitiationWindow = cmd.InitiationWindow
 	flow.Name = cmd.Name
 	flow.Icon = cmd.Icon
 	flow.Description = cmd.Description
 	flow.Labels = cmd.Labels
-	flow.BindingMode = cmd.BindingMode
-	flow.BusinessBinding = businessBinding
 	flow.AdminUserIDs = cmd.AdminUserIDs
 	flow.IsAllInitiationAllowed = cmd.IsAllInitiationAllowed
 	flow.InstanceTitleTemplate = cmd.InstanceTitleTemplate
@@ -122,8 +119,8 @@ func (h *UpdateFlowHandler) Handle(ctx context.Context, cmd UpdateFlowCmd) (*app
 		Model(&flow).
 		Select(
 			"name", "icon", "description", "labels",
-			"binding_mode", "business_binding",
-			"admin_user_ids", "is_all_initiation_allowed", "instance_title_template",
+			"void_policy", "void_flow_code",
+			"admin_user_ids", "is_all_initiation_allowed", "initiation_window", "instance_title_template",
 		).
 		WherePK().
 		Exec(ctx); err != nil {

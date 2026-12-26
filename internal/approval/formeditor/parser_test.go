@@ -33,19 +33,48 @@ import (
 // stable token to assert (malformed JSON). Every error fixture in testdata/ must
 // have an entry here; enumerateSchemas fails the error test otherwise.
 var errorTokens = map[string][]string{
-	"unmappable_switch":           {"flag", "switch"},
-	"unmappable_daterange":        {"span", "daterange"},
-	"unknown_type":                {"score", "rating"},
-	"nested_subform":              {"items.parts"},
-	"table_columns_empty":         {"items"},
-	"unmappable_column":           {"items.flag", "switch"},
-	"cross_device_kind_conflict":  {"amount", "input", "number"},
-	"cross_device_table_conflict": {"items"},
-	// A key valid on pc (textfield) but unmappable on mobile (switch) must fail
-	// regardless of sighting order — the second sighting is classified, not
-	// silently deduped.
-	"cross_device_unmappable": {"a", "switch"},
-	"malformed_json":          nil,
+	"unknown_type":                                  {"score", "rating"},
+	"nested_subform":                                {"items.parts"},
+	"table_columns_empty":                           {"items"},
+	"cross_device_kind_conflict":                    {"amount", "input", "number"},
+	"cross_device_select_multiplicity":              {"tags", "select", "select (multiple)"},
+	"cross_device_date_granularity":                 {"period", "date (month)", "date"},
+	"cross_device_options_conflict":                 {"city"},
+	"cross_device_options_label_conflict":           {"level"},
+	"cross_device_options_meta_conflict":            {"ward"},
+	"cross_device_options_source_conflict":          {"gender"},
+	"cross_device_validation_conflict":              {"phone"},
+	"cross_device_table_validation_conflict":        {"items"},
+	"cross_device_storage_conflict":                 {"amount", "decimal(2)", "decimal(4)"},
+	"cross_device_table_conflict":                   {"items"},
+	"cross_device_table_row_mode_conflict":          {"checks"},
+	"cross_device_fixed_rows_mode_conflict":         {"checks"},
+	"cross_device_fixed_rows_source_conflict":       {"checks"},
+	"cross_device_fixed_rows_item_key_conflict":     {"checks"},
+	"cross_device_fixed_rows_group_key_conflict":    {"checks"},
+	"cross_device_fixed_rows_group_order_conflict":  {"checks"},
+	"cross_device_fixed_rows_group_label_conflict":  {"checks"},
+	"cross_device_fixed_rows_group_source_conflict": {"checks"},
+	"cross_device_table_column_options_conflict":    {"checks.result"},
+	"cross_device_tree_leaf_only_conflict":          {"region"},
+	"cross_device_tree_mapping_conflict":            {"dept"},
+	"subform_fixed_item_key_empty":                  {"checks"},
+	"subform_fixed_item_key_conflict":               {"checks", "item"},
+	"subform_fixed_source_kind_invalid":             {"checks", "tree"},
+	"subform_fixed_source_empty":                    {"checks"},
+	"subform_fixed_source_duplicate":                {"checks"},
+	"subform_fixed_source_codeset_empty":            {"checks"},
+	"subform_fixed_source_remote_incomplete":        {"checks"},
+	"subform_fixed_group_key_empty":                 {"checks"},
+	"subform_fixed_group_key_conflict_item":         {"checks", "item"},
+	"subform_fixed_group_key_conflict_column":       {"checks", "note"},
+	"subform_fixed_groups_empty":                    {"checks"},
+	"subform_fixed_group_value_empty":               {"checks"},
+	"subform_fixed_group_value_duplicate":           {"checks", "g1"},
+	"subform_fixed_group_label_empty":               {"checks"},
+	"subform_fixed_group_source_invalid":            {"checks", "g1"},
+	"cross_device_boolean_kind_conflict":            {"urgent", "input", "boolean"},
+	"malformed_json":                                nil,
 }
 
 func loadFixture(t *testing.T, name string) []byte {
@@ -163,4 +192,20 @@ func TestParseFormFieldsBlankSchema(t *testing.T) {
 			require.Nil(t, got, "a blank schema must project no fields")
 		})
 	}
+}
+
+func TestParseFormFieldsMetaBoundParams(t *testing.T) {
+	parser := formeditor.NewParser()
+	fields, err := parser.ParseFormFields(t.Context(), loadFixture(t, "datasource_remote_meta.schema.json"))
+	require.NoError(t, err, "datasource_remote_meta must project without error")
+	require.Len(t, fields, 4, "datasource_remote_meta must project all 4 fields")
+
+	require.True(t, fields[0].OptionSource.Request.HasBoundParams(),
+		"meta-only reference binding must report HasBoundParams=true")
+	require.True(t, fields[1].OptionSource.Request.HasBoundParams(),
+		"meta expression binding must report HasBoundParams=true")
+	require.False(t, fields[2].OptionSource.Request.HasBoundParams(),
+		"literal-only meta must report HasBoundParams=false")
+	require.False(t, fields[3].FixedRows.Single.Source.Request.HasBoundParams(),
+		"fixed-row literal-only meta must report HasBoundParams=false")
 }

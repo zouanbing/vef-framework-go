@@ -29,10 +29,6 @@ var Module = fx.Module(
 			cfg.LoginRateLimit = 6
 		}
 
-		if cfg.RefreshRateLimit <= 0 {
-			cfg.RefreshRateLimit = 1
-		}
-
 		return cfg
 	}),
 	fx.Decorate(
@@ -57,7 +53,7 @@ var Module = fx.Module(
 		newJWT,
 		fx.Annotate(
 			newTokenAuthenticators,
-			fx.ParamTags(``, ``, `optional:"true"`),
+			fx.ParamTags(``, ``, `optional:"true"`, ``, ``, `group:"vef:security:challenge_providers"`),
 			fx.ResultTags(`group:"vef:security:authenticators,flatten"`),
 		),
 		NewJWTTokenGenerator,
@@ -108,6 +104,7 @@ var Module = fx.Module(
 			NewRBACDataPermissionResolver,
 			fx.ParamTags(`optional:"true"`),
 		),
+		NewRecordAccessChecker,
 		fx.Annotate(
 			NewAuthResource,
 			fx.ResultTags(`group:"vef:api:resources"`),
@@ -288,6 +285,7 @@ func newTokenAuthenticators(
 	userLoader security.UserLoader,
 	store security.SessionStore,
 	policy security.SessionPolicy,
+	challengeProviders []security.ChallengeProvider,
 ) []security.Authenticator {
 	if cfg.EffectiveTokenType() == config.TokenTypeOpaque {
 		return []security.Authenticator{NewOpaqueTokenAuthenticator(store, policy)}
@@ -295,7 +293,7 @@ func newTokenAuthenticators(
 
 	return []security.Authenticator{
 		NewJWTAuthenticator(jwt),
-		NewJWTRefreshAuthenticator(jwt, userLoader),
+		NewJWTRefreshAuthenticator(jwt, userLoader, challengeProviders),
 	}
 }
 

@@ -50,7 +50,6 @@ func (s *PublishVersionTestSuite) SetupSuite() {
 		CategoryID:             category.ID,
 		Code:                   "publish-test-flow",
 		Name:                   "Publish Test Flow",
-		BindingMode:            approval.BindingStandalone,
 		IsAllInitiationAllowed: true,
 		InstanceTitleTemplate:  "Test",
 		IsActive:               true,
@@ -61,8 +60,8 @@ func (s *PublishVersionTestSuite) SetupSuite() {
 
 	s.flowID = flow.ID
 	s.bus = eventtest.NewFakeBus()
-	s.deployHandler = wrapWithBus(s.bus, command.NewDeployFlowHandler(s.db, service.NewFlowDefinitionService(), formeditor.NewParser()))
-	s.publishHandler = wrapWithBus(s.bus, command.NewPublishVersionHandler(s.db, nil, nil))
+	s.deployHandler = wrapWithBus(s.bus, command.NewDeployFlowHandler(s.db, service.NewFlowDefinitionService(), formeditor.NewParser(), nil, nil, newTestBindingValidator()))
+	s.publishHandler = wrapWithBus(s.bus, command.NewPublishVersionHandler(s.db, nil))
 }
 
 func (s *PublishVersionTestSuite) TearDownTest() {
@@ -101,7 +100,6 @@ func (s *PublishVersionTestSuite) deployVersion() *approval.FlowVersion {
 	version, err := s.deployHandler.Handle(s.ctx, command.DeployFlowCmd{
 		FlowID:         s.flowID,
 		FlowDefinition: simpleFlowDef(),
-		Caller:         approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should deploy version")
 
@@ -114,7 +112,6 @@ func (s *PublishVersionTestSuite) TestPublishSuccess() {
 	_, err := s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  version.ID,
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should publish version without error")
 
@@ -154,7 +151,6 @@ func (s *PublishVersionTestSuite) TestPublishVersionNotFound() {
 	_, err := s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  "non-existent-version-id",
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().Error(err, "Should fail for non-existent version")
 	s.Assert().ErrorIs(err, approval.ErrVersionNotFound, "Should return ErrVersionNotFound")
@@ -167,7 +163,6 @@ func (s *PublishVersionTestSuite) TestPublishAlreadyPublished() {
 	_, err := s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  version.ID,
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should publish version first time")
 
@@ -175,7 +170,6 @@ func (s *PublishVersionTestSuite) TestPublishAlreadyPublished() {
 	_, err = s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  version.ID,
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().Error(err, "Should fail for already published version")
 	s.Assert().ErrorIs(err, approval.ErrVersionNotDraft, "Should return ErrVersionNotDraft")
@@ -187,7 +181,6 @@ func (s *PublishVersionTestSuite) TestPublishUpdatesFlowCurrentVersion() {
 	_, err := s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  version.ID,
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should publish version")
 
@@ -206,7 +199,6 @@ func (s *PublishVersionTestSuite) TestPublishArchivesOldVersions() {
 	_, err := s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  v1.ID,
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should publish first version")
 
@@ -215,7 +207,6 @@ func (s *PublishVersionTestSuite) TestPublishArchivesOldVersions() {
 	_, err = s.publishHandler.Handle(s.ctx, command.PublishVersionCmd{
 		VersionID:  v2.ID,
 		OperatorID: "admin-user",
-		Caller:     approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should publish second version")
 

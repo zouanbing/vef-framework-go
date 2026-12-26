@@ -4,32 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
-
-	"github.com/coldsmirk/vef-framework-go/orm"
 )
-
-// BusinessRefProvider supplies the business reference for a newly created
-// instance when Flow.BindingMode is BindingBusiness. It exists for the one
-// binding step the engine cannot do generically — resolving or allocating
-// the business row — and runs inside the start_instance transaction, so
-// returning an error rolls back the entire instance creation.
-//
-// The write-back of approval outcomes onto the business table is NOT part
-// of this contract: it is engine-owned, configuration-driven, and not
-// overridable. Hosts needing deeper integration register an
-// InstanceLifecycleHook or subscribe to instance events — extensions add
-// what the engine does not do; they do not replace what it does.
-//
-// Hosts register an implementation via vef.SupplyBusinessRefProvider.
-type BusinessRefProvider interface {
-	// OnInstanceCreated resolves or creates the business row bound to the
-	// instance and returns its reference (see Instance.BusinessRef for the
-	// shape contract). Returning an empty string indicates the host has
-	// nothing to bind — e.g. the caller already supplied businessRef in the
-	// start parameters. Runs inside the start_instance transaction; an
-	// error rolls back instance creation.
-	OnInstanceCreated(ctx context.Context, db orm.DB, flow *Flow, instance *Instance) (businessRef string, err error)
-}
 
 // BusinessBindingConfig describes the business row targeted by a flow and the
 // columns that receive approval lifecycle state. KeyColumns must exactly match
@@ -66,15 +41,21 @@ const (
 
 // BusinessRefResolver turns the opaque Instance.BusinessRef into the record
 // key the engine-owned write-back matches against. The returned key must name
-// exactly the flow's configured BusinessBinding.KeyColumns. The default
-// resolver treats a single-column ref verbatim and decodes a multi-column ref
-// from a JSON object. Hosts with another ref shape register a custom resolver.
+// exactly the binding's KeyColumns. The default resolver treats a
+// single-column ref verbatim and decodes a multi-column ref from a JSON
+// object. Hosts with another ref shape register a custom resolver.
 //
 // Hosts register an implementation via vef.SupplyBusinessRefResolver.
 type BusinessRefResolver interface {
-	// ResolveRecordKey extracts the configured business record key from
-	// businessRef. Returning an error fails the write-back for this instance.
-	ResolveRecordKey(ctx context.Context, flow *Flow, businessRef string) (BusinessRecordKey, error)
+	// ResolveRecordKey extracts the business record key from the instance's
+	// BusinessRef, which is never blank here. binding is the instance's
+	// version's frozen binding, already normalized. The instance carries its
+	// kind, the tenant it runs in and the applicant, so a resolver can scope
+	// the key to that tenant — a shared flow serves every tenant — and refuse
+	// a reference the applicant may not bind; the ref may come straight from
+	// the client. Returning an error fails the start, ErrInvalidBusinessRef
+	// for a malformed reference.
+	ResolveRecordKey(ctx context.Context, binding *BusinessBindingConfig, instance *Instance) (BusinessRecordKey, error)
 }
 
 // BindingTrigger identifies the lifecycle moment associated with a failed

@@ -8,6 +8,7 @@ import (
 
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/approval/admin"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/orm"
 	"github.com/coldsmirk/vef-framework-go/page"
 	"github.com/coldsmirk/vef-framework-go/result"
@@ -37,10 +38,10 @@ func applyLabelsFilter(cb orm.ConditionBuilder, labels map[string]string) {
 }
 
 // instanceDetailBundle holds the full set of related records needed to build an
-// instance-detail DTO. Both GetAdminInstanceDetailHandler and
-// GetMyInstanceDetailHandler load the same record set; this struct lets them
-// share a single loadInstanceDetailBundle helper and apply their own auth gate
-// and DTO projection on top.
+// instance-detail DTO. The admin detail, the self-service detail and the progress
+// view load the same record set; this struct lets them share a single
+// loadInstanceDetailBundle helper and apply their own auth gate and DTO
+// projection on top.
 type instanceDetailBundle struct {
 	Instance    approval.Instance
 	Flow        approval.Flow
@@ -69,6 +70,27 @@ type instanceDetailBundle struct {
 	// pinned to the same version, used to build the read-only progress graph.
 	// Nil when the version has no graph or is missing.
 	FlowSchema *approval.FlowDefinition
+}
+
+// participation reports how the user takes part in the instance.
+func (b *instanceDetailBundle) participation(userID string) *approval.Participation {
+	hasCC := slices.ContainsFunc(b.CCRecords, func(record approval.CCRecord) bool { return record.CCUserID == userID })
+
+	return service.ResolveParticipation(&b.Instance, b.Tasks, hasCC, userID)
+}
+
+// currentNodeName names the node the instance sits on, nil when it sits on none.
+func (b *instanceDetailBundle) currentNodeName() *string {
+	if b.Instance.CurrentNodeID == nil {
+		return nil
+	}
+
+	name, ok := b.NodeNameMap[*b.Instance.CurrentNodeID]
+	if !ok {
+		return nil
+	}
+
+	return &name
 }
 
 // loadInstanceDetailBundle loads the instance identified by instanceID together
@@ -175,22 +197,6 @@ func loadInstanceDetailBundle(ctx context.Context, db orm.DB, instanceID string)
 		FormFields:  version.FormFields,
 		FlowSchema:  version.FlowSchema,
 	}, nil
-}
-
-// scopeCCByTenant returns the CC→instance tenant-scoping closure shared by the
-// cc-records and pending-counts queries: it joins apv_instance (alias "i") on
-// instance_id and filters i.tenant_id. Apply it via ApplyIf so the nil guard
-// stays at the call site (the closure dereferences tenantID). Keeping the join
-// in one place stops the two queries' tenant-scoping semantics from drifting.
-func scopeCCByTenant(tenantID *string) func(orm.SelectQuery) {
-	return func(sq orm.SelectQuery) {
-		sq.Join((*approval.Instance)(nil), func(cb orm.ConditionBuilder) {
-			cb.EqualsColumn("instance_id", "i.id")
-		}, "i").
-			Where(func(cb orm.ConditionBuilder) {
-				cb.Equals("i.tenant_id", *tenantID)
-			})
-	}
 }
 
 // MyTaskFilter holds the filters the my-pending and my-completed task lists
@@ -381,25 +387,27 @@ func loadInstanceEnrichment(ctx context.Context, db orm.DB, instances []approval
 	return flowMap, nodeMap, nil
 }
 
-// loadPublishedFlowIDs returns the subset of flowIDs that have at least one
-// published version. Uses Distinct to avoid duplicates when a flow has multiple
-// published versions.
-func loadPublishedFlowIDs(ctx context.Context, db orm.DB, flowIDs []string) ([]string, error) {
-	var publishedFlowIDs []string
+// loadPublishedKinds maps each published flow to its frozen business kind.
+func loadPublishedKinds(ctx context.Context, db orm.DB, flowIDs []string) (map[string]*approval.BusinessKind, error) {
+	var versions []approval.FlowVersion
 
 	if err := db.NewSelect().
-		Model((*approval.FlowVersion)(nil)).
-		Distinct().
-		Select("flow_id").
+		Model(&versions).
+		Select("flow_id", "business_kind").
 		Where(func(cb orm.ConditionBuilder) {
 			cb.In("flow_id", flowIDs).
 				Equals("status", approval.VersionPublished)
 		}).
-		Scan(ctx, &publishedFlowIDs); err != nil {
+		Scan(ctx); err != nil {
 		return nil, fmt.Errorf("query published flow versions: %w", err)
 	}
 
-	return publishedFlowIDs, nil
+	kinds := make(map[string]*approval.BusinessKind, len(versions))
+	for _, v := range versions {
+		kinds[v.FlowID] = v.BusinessKind
+	}
+
+	return kinds, nil
 }
 
 // loadCategoryMap loads flow categories by IDs and returns a map keyed by category ID.

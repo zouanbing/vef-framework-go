@@ -7,7 +7,7 @@ import (
 
 // TimelineEntryKind classifies one entry of an instance timeline. Node-visit
 // entries reuse the node-kind vocabulary (start / approval / handle / cc / end);
-// instance-level milestones (withdraw / terminate) carry their action name.
+// instance-level milestones (withdraw / terminate / void) carry their action name.
 // Condition never appears — a branch routes without anything to narrate.
 //
 // The end entry is the timeline's closing marker: reaching the end node is the
@@ -26,6 +26,7 @@ const (
 	TimelineEntryEnd       TimelineEntryKind = "end"
 	TimelineEntryWithdraw  TimelineEntryKind = "withdraw"
 	TimelineEntryTerminate TimelineEntryKind = "terminate"
+	TimelineEntryVoid      TimelineEntryKind = "void"
 )
 
 // TimelineEntry is one step of the instance timeline — the chronological,
@@ -35,13 +36,15 @@ const (
 // re-entered after a rollback produces a second entry. Entries end at the node
 // currently in progress — unreached nodes are not predicted.
 //
+// VisitID identifies each traversal, including repeated visits to the same node.
+// Instance-level milestones omit it.
 // Node entries carry the node's display config and the people involved:
 // Participants for approval/handle entries (one per task, fused with the log
 // that finished it), CCRecipients for delivered carbon copies (both cc nodes
 // and timing-based CC configured on approval/handle nodes), and Activities for
 // side actions that happened at the node (transfer, rollback, add/remove
 // assignee, manual CC, urge, system execution — and submit/resubmit on start
-// entries). Milestone entries (withdraw / terminate) hold a single activity
+// entries). Milestone entries (withdraw / terminate / void) hold a single activity
 // describing who closed the instance and why.
 type TimelineEntry struct {
 	Kind           TimelineEntryKind `json:"kind"`
@@ -58,4 +61,5 @@ type TimelineEntry struct {
 	Activities     []Activity        `json:"activities,omitempty"`
 	StartedAt      timex.DateTime    `json:"startedAt"`
 	FinishedAt     *timex.DateTime   `json:"finishedAt,omitempty"`
+	VisitID        *string           `json:"visitId,omitempty"`
 }

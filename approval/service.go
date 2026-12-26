@@ -74,7 +74,8 @@ type Service interface {
 	// StartInstanceInput.FlowCode and returns it after the engine has
 	// traversed the start node — a flow whose start node reaches an end node
 	// without stopping comes back already completed. Initiation permission is
-	// enforced against the applicant exactly as for a request.
+	// enforced against the applicant exactly as for a request. A matching
+	// idempotent retry returns the current state of the original instance.
 	StartInstance(ctx context.Context, db orm.DB, in StartInstanceInput) (*Instance, error)
 
 	// WithdrawInstance withdraws a running or returned instance on behalf of
@@ -82,8 +83,12 @@ type Service interface {
 	WithdrawInstance(ctx context.Context, db orm.DB, in WithdrawInstanceInput) error
 
 	// ResubmitInstance resubmits a returned instance with new form data on
-	// behalf of its applicant; the operator must be the applicant.
+	// behalf of its applicant; the operator must be the applicant. A matching
+	// idempotent retry returns nil even after the instance has moved on.
 	ResubmitInstance(ctx context.Context, db orm.DB, in ResubmitInstanceInput) error
+
+	// VoidInstance reverses an approved instance under its flow's direct policy.
+	VoidInstance(ctx context.Context, db orm.DB, in VoidInstanceInput) error
 
 	// TerminateInstance force-closes an instance. Running, returned and
 	// withdrawn instances can all be terminated — the instance state machine
@@ -108,6 +113,9 @@ type Service interface {
 	// RollbackTask returns the instance to an earlier node (退回); the
 	// operator must hold the task and the node must allow rollback.
 	RollbackTask(ctx context.Context, db orm.DB, in RollbackTaskInput) error
+
+	// ApplyHandovers migrates the specified users' in-flight work within the caller's tenant scope.
+	ApplyHandovers(ctx context.Context, db orm.DB, input ApplyHandoversInput) (*HandoverReport, error)
 
 	// ReassignTask moves a pending task to a different assignee; the operator
 	// need not hold the task. Administrative: only the tenant scope is
@@ -143,6 +151,11 @@ type Service interface {
 	// or permission fault. Administrative: only the tenant scope is enforced,
 	// so the caller owns the permission check (see the interface comment).
 	RetryBusinessProjection(ctx context.Context, db orm.DB, in RetryBusinessProjectionInput) error
+
+	// SaveAnnotation creates or edits a held task draft or an applicant's response.
+	SaveAnnotation(ctx context.Context, db orm.DB, in SaveAnnotationInput) (*AnnotationView, error)
+	// DeleteAnnotation removes the author's still-editable draft.
+	DeleteAnnotation(ctx context.Context, db orm.DB, in DeleteAnnotationInput) error
 }
 
 // StartInstanceInput describes a new instance to start.
@@ -156,22 +169,23 @@ type Service interface {
 // must supply values it trusts rather than forward anything a client sent —
 // globals steer condition branches.
 type StartInstanceInput struct {
-	// TenantID selects the tenant whose flow to start; empty means
-	// DefaultTenantID.
+	// TenantID is the tenant the instance runs in. An ordinary Caller always
+	// starts in its own tenant, so the value only takes effect for SystemCaller
+	// and super-admin callers; left empty, they start in their own tenant when
+	// they carry one, else in DefaultTenantID.
 	TenantID string
-	// FlowCode identifies the flow within the tenant.
+	// FlowCode names the flow: the tenant's own flow with that code, or else
+	// the shared flow with that code (see Flow.IsShared).
 	FlowCode string
 	// Applicant is the person the instance is started for. Initiation
 	// permission, the same-applicant node policy and the applicant subjects
 	// of condition routing all read it, so fill the department fields when
 	// the flow routes or resolves assignees by department.
 	Applicant UserInfo
-	// BusinessRef is the optional opaque handle of the business record the
-	// instance belongs to. A business-bound flow may also allocate it through
-	// its BusinessRefProvider, in which case a non-empty value here wins.
+	// BusinessRef names an existing record for a business handler to authorize and submit.
+	// A form flow may carry an opaque reference.
 	BusinessRef *string
-	// FormData is the submitted form, validated against the published
-	// version's form fields.
+	// FormData is the submitted form. A business handler validates it and returns the approval snapshot.
 	FormData map[string]any
 	// Globals is the host-supplied global-variable snapshot persisted onto the
 	// instance (Instance.Globals) and resolved by condition evaluation —
@@ -180,6 +194,11 @@ type StartInstanceInput struct {
 	Globals map[string]any
 	// Caller carries the tenant authority of this call (see the type comment).
 	Caller CallerContext
+	// IdempotencyKey optionally identifies this submission within the instance tenant.
+	// A nonempty key (up to 128 characters) is bound to the applicant, operation and
+	// submitted input. A matching retry skips submission and traversal; conflicting
+	// reuse returns ErrIdempotencyConflict.
+	IdempotencyKey string
 }
 
 // WithdrawInstanceInput describes an instance withdrawal.
@@ -202,6 +221,11 @@ type ResubmitInstanceInput struct {
 	// the published version's form fields.
 	FormData map[string]any
 	Caller   CallerContext
+	// IdempotencyKey optionally identifies this submission within the instance tenant.
+	// A nonempty key (up to 128 characters) is bound to the applicant, operation and
+	// submitted input. A matching retry skips submission and traversal; conflicting
+	// reuse returns ErrIdempotencyConflict.
+	IdempotencyKey string
 }
 
 // TerminateInstanceInput describes a forced instance closure.

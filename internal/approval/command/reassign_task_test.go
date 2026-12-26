@@ -34,7 +34,7 @@ type ReassignTaskTestSuite struct {
 }
 
 func (s *ReassignTaskTestSuite) SetupSuite() {
-	s.handler = wrapWithBusAndDB(s.db, eventtest.NewFakeBus(), command.NewReassignTaskHandler(s.db, service.NewTaskService(), nil))
+	s.handler = wrapWithBusAndDB(s.db, eventtest.NewFakeBus(), command.NewReassignTaskHandler(s.db, service.NewTaskService(), nil, explicitHandoverResolver{}))
 	s.fixture = setupMinimalFixture(s.T(), s.ctx, s.db, "reassign")
 
 	node := &approval.FlowNode{
@@ -87,6 +87,7 @@ func (s *ReassignTaskTestSuite) insertInstanceAndTask(assigneeID string, taskSta
 
 func (s *ReassignTaskTestSuite) TestReassignSuccess() {
 	_, task := s.insertInstanceAndTask("original-user", approval.TaskPending)
+	draftID := seedTaskDraft(s.T(), s.ctx, s.db, task)
 
 	operator := approval.UserInfo{ID: "admin-1", Name: "Admin"}
 	_, err := s.handler.Handle(s.ctx, command.ReassignTaskCmd{
@@ -97,6 +98,7 @@ func (s *ReassignTaskTestSuite) TestReassignSuccess() {
 		Caller:        approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should reassign task without error")
+	requireNoteStatus(s.T(), s.ctx, s.db, draftID, approval.AnnotationDiscarded)
 
 	// Verify task assignee updated
 	var updated approval.Task
@@ -194,4 +196,19 @@ func (s *ReassignTaskTestSuite) TestReassignShouldRejectExistingActiveTarget() {
 	})
 	s.Require().Error(err, "Should reject reassignment to assignee with active task on the same node")
 	s.Assert().ErrorIs(err, approval.ErrInvalidTransferTarget, "Should return invalid target error for duplicate active assignee")
+}
+
+func (s *ReassignTaskTestSuite) TestExplicitHandoverTarget() {
+	_, task := s.insertInstanceAndTask("original", approval.TaskPending)
+	for _, target := range []string{"moved", "departed"} {
+		s.Run(target, func() {
+			_, err := s.handler.Handle(s.ctx, command.ReassignTaskCmd{TaskID: task.ID, NewAssigneeID: target, Operator: approval.UserInfo{ID: "operator"}, Caller: approval.SystemCaller})
+			s.Require().ErrorIs(err, approval.ErrUserHandedOver, "Should refuse explicit picks with 40028")
+			s.ErrorContains(err, target, "Should identify the rejected assignee")
+
+			if target == "moved" {
+				s.ErrorContains(err, "Morgan", "Should identify successor")
+			}
+		})
+	}
 }

@@ -60,6 +60,7 @@ type DomainEvent interface {
 // reference them by symbol rather than risking a typo on the wire string.
 const (
 	EventTypeInstanceCreated       = "approval.instance.created"
+	EventTypeInstanceVoided        = "approval.instance.voided"
 	EventTypeInstanceCompleted     = "approval.instance.completed"
 	EventTypeInstanceWithdrawn     = "approval.instance.withdrawn"
 	EventTypeInstanceRolledBack    = "approval.instance.rolled_back"
@@ -76,6 +77,7 @@ const (
 	EventTypeTaskRejected        = "approval.task.rejected"
 	EventTypeTaskCanceled        = "approval.task.canceled"
 	EventTypeTaskTransferred     = "approval.task.transferred"
+	EventTypeTaskHandedOver      = "approval.task.handed_over"
 	EventTypeTaskReassigned      = "approval.task.reassigned"
 	EventTypeTaskTimedOut        = "approval.task.timed_out"
 	EventTypeAssigneesAdded      = "approval.task.assignees_added"
@@ -83,7 +85,8 @@ const (
 	EventTypeTaskDeadlineWarning = "approval.task.deadline_warning"
 	EventTypeTaskUrged           = "approval.task.urged"
 
-	EventTypeCCNotified = "approval.cc.notified"
+	EventTypeAnnotationPublished = "approval.annotation.published"
+	EventTypeCCNotified          = "approval.cc.notified"
 
 	EventTypeFlowCreated   = "approval.flow.created"
 	EventTypeFlowUpdated   = "approval.flow.updated"
@@ -103,6 +106,7 @@ func AllEventTypes() []string {
 	return []string{
 		EventTypeInstanceCreated,
 		EventTypeInstanceCompleted,
+		EventTypeInstanceVoided,
 		EventTypeInstanceWithdrawn,
 		EventTypeInstanceRolledBack,
 		EventTypeInstanceReturned,
@@ -117,11 +121,13 @@ func AllEventTypes() []string {
 		EventTypeTaskCanceled,
 		EventTypeTaskTransferred,
 		EventTypeTaskReassigned,
+		EventTypeTaskHandedOver,
 		EventTypeTaskTimedOut,
 		EventTypeAssigneesAdded,
 		EventTypeAssigneesRemoved,
 		EventTypeTaskDeadlineWarning,
 		EventTypeTaskUrged,
+		EventTypeAnnotationPublished,
 		EventTypeCCNotified,
 		EventTypeFlowCreated,
 		EventTypeFlowUpdated,

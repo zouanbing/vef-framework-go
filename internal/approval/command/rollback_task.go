@@ -29,7 +29,7 @@ type RollbackTaskHandler struct {
 	instanceSvc   *service.InstanceService
 	validationSvc *service.ValidationService
 	engine        *engine.FlowEngine
-	formStorage   *storage.Dispatcher
+	formStorage   *storage.Projector
 }
 
 // NewRollbackTaskHandler creates a new RollbackTaskHandler. formStorage refreshes
@@ -41,7 +41,7 @@ func NewRollbackTaskHandler(
 	instanceSvc *service.InstanceService,
 	validationSvc *service.ValidationService,
 	eng *engine.FlowEngine,
-	formStorage *storage.Dispatcher,
+	formStorage *storage.Projector,
 ) *RollbackTaskHandler {
 	return &RollbackTaskHandler{
 		db:            db,
@@ -56,29 +56,32 @@ func NewRollbackTaskHandler(
 func (h *RollbackTaskHandler) Handle(ctx context.Context, cmd RollbackTaskCmd) (cqrs.Unit, error) {
 	db := contextx.DB(ctx, h.db)
 
-	tc, err := h.taskSvc.PrepareOperation(ctx, db, cmd.TaskID, cmd.Operator, cmd.Caller, cmd.FormData)
+	action := &approval.TaskActionContext{Action: approval.ActionRollback, Operator: cmd.Operator, Opinion: cmd.Opinion, FormData: cmd.FormData}
+
+	tc, err := h.taskSvc.PrepareDecision(ctx, db, cmd.TaskID, cmd.Caller, action, h.validationSvc, func(ac *approval.TaskActionContext) error {
+		if !ac.Node.IsRollbackAllowed {
+			return approval.ErrRollbackNotAllowed
+		}
+
+		targetNodeID := strings.TrimSpace(cmd.TargetNodeID)
+		if targetNodeID == "" {
+			return approval.ErrInvalidRollbackTarget
+		}
+
+		if err := h.validationSvc.ValidateRollbackTarget(ctx, db, ac.Instance, ac.Node, targetNodeID); err != nil {
+			return err
+		}
+
+		ac.TargetNodeID = targetNodeID
+
+		return nil
+	})
 	if err != nil {
 		return cqrs.Unit{}, err
 	}
 
-	if err := h.validationSvc.ValidateOpinion(tc.Node, cmd.Opinion); err != nil {
-		return cqrs.Unit{}, err
-	}
-
 	instance, task, node := tc.Instance, tc.Task, tc.Node
-
-	if !node.IsRollbackAllowed {
-		return cqrs.Unit{}, approval.ErrRollbackNotAllowed
-	}
-
-	targetNodeID := strings.TrimSpace(cmd.TargetNodeID)
-	if targetNodeID == "" {
-		return cqrs.Unit{}, approval.ErrInvalidRollbackTarget
-	}
-
-	if err := h.validationSvc.ValidateRollbackTarget(ctx, db, instance, node, targetNodeID); err != nil {
-		return cqrs.Unit{}, err
-	}
+	targetNodeID := action.TargetNodeID
 
 	if err := h.taskSvc.FinishTask(ctx, db, task, approval.TaskRolledBack); err != nil {
 		return cqrs.Unit{}, err
@@ -97,8 +100,10 @@ func (h *RollbackTaskHandler) Handle(ctx context.Context, cmd RollbackTaskCmd) (
 	}
 
 	// Resolve form data per the node's rollback data strategy (keep / clear).
-	if err := h.instanceSvc.ApplyRollbackFormData(ctx, db, instance, targetNodeID, node.RollbackDataStrategy); err != nil {
-		return cqrs.Unit{}, err
+	if instance.BusinessKind == nil {
+		if err := h.instanceSvc.ApplyRollbackFormData(ctx, db, instance, targetNodeID, node.RollbackDataStrategy); err != nil {
+			return cqrs.Unit{}, err
+		}
 	}
 
 	instance.CurrentNodeID = new(targetNodeID)
@@ -120,6 +125,21 @@ func (h *RollbackTaskHandler) Handle(ctx context.Context, cmd RollbackTaskCmd) (
 	}
 
 	events := canceledEvents
+
+	// Logged before the engine re-enters the target, which logs its own
+	// decisions as it goes.
+	actionLog := h.taskSvc.BuildActionLog(
+		instance.ID,
+		task,
+		cmd.Operator,
+		approval.ActionRollback,
+		service.ActionLogParams{
+			Opinion:          cmd.Opinion,
+			RollbackToNodeID: targetNodeID,
+			Attachments:      cmd.Attachments,
+		},
+	)
+	behavior.ActionLogCollectorFromContext(ctx).Add(actionLog)
 
 	if targetNode.Kind == approval.NodeStart {
 		// Return to initiator: pause instance as returned. State machine
@@ -168,19 +188,6 @@ func (h *RollbackTaskHandler) Handle(ctx context.Context, cmd RollbackTaskCmd) (
 			return cqrs.Unit{}, fmt.Errorf("sync form projection: %w", err)
 		}
 	}
-
-	actionLog := h.taskSvc.BuildActionLog(
-		instance.ID,
-		task,
-		cmd.Operator,
-		approval.ActionRollback,
-		service.ActionLogParams{
-			Opinion:          cmd.Opinion,
-			RollbackToNodeID: targetNodeID,
-			Attachments:      cmd.Attachments,
-		},
-	)
-	behavior.ActionLogCollectorFromContext(ctx).Add(actionLog)
 
 	behavior.EventCollectorFromContext(ctx).Add(events...)
 

@@ -12,7 +12,10 @@ import "context"
 type InitiatorResolveContext struct {
 	// FlowID identifies the flow being started.
 	FlowID string
-	// TenantID is the flow's tenant.
+	// TenantID is the tenant the flow is being started in — the applicant's.
+	// For a shared flow started outside the tenant that owns it, it is the
+	// starting tenant, never the flow's, so a rule resolving tenant membership
+	// answers for the tenant the instance will run in.
 	TenantID string
 	// Applicant is the person asking to start the flow. The ID and the
 	// department resolved from their security principal are always present;

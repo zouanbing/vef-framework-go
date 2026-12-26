@@ -8,6 +8,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/approval/my"
 	"github.com/coldsmirk/vef-framework-go/contextx"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/engine"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
@@ -20,18 +21,21 @@ type GetMyInstanceDetailQuery struct {
 	cqrs.BaseQuery
 
 	InstanceID string
-	UserID     string
+	Viewer     approval.UserInfo
+	Caller     approval.CallerContext
 }
 
 // GetMyInstanceDetailHandler handles the GetMyInstanceDetailQuery.
 type GetMyInstanceDetailHandler struct {
-	db      orm.DB
-	taskSvc *service.TaskService
+	db          orm.DB
+	registry    *business.Registry
+	formGlobals *service.FormGlobalsService
+	validation  *service.ValidationService
 }
 
 // NewGetMyInstanceDetailHandler creates a new GetMyInstanceDetailHandler.
-func NewGetMyInstanceDetailHandler(db orm.DB, taskSvc *service.TaskService) *GetMyInstanceDetailHandler {
-	return &GetMyInstanceDetailHandler{db: db, taskSvc: taskSvc}
+func NewGetMyInstanceDetailHandler(db orm.DB, registry *business.Registry, formGlobals *service.FormGlobalsService, validation *service.ValidationService) *GetMyInstanceDetailHandler {
+	return &GetMyInstanceDetailHandler{db: db, registry: registry, formGlobals: formGlobals, validation: validation}
 }
 
 func (h *GetMyInstanceDetailHandler) Handle(ctx context.Context, query GetMyInstanceDetailQuery) (*my.InstanceDetail, error) {
@@ -42,13 +46,8 @@ func (h *GetMyInstanceDetailHandler) Handle(ctx context.Context, query GetMyInst
 		return nil, err
 	}
 
-	// Check participant membership.
-	isParticipant, err := h.taskSvc.IsInstanceParticipant(ctx, db, query.InstanceID, query.UserID)
-	if err != nil {
-		return nil, err
-	}
-
-	if !isParticipant {
+	participation := bundle.participation(query.Viewer.ID)
+	if !participation.IsParticipant() {
 		return nil, approval.ErrAccessDenied
 	}
 
@@ -58,38 +57,62 @@ func (h *GetMyInstanceDetailHandler) Handle(ctx context.Context, query GetMyInst
 
 	// Resolve the viewer-scoped field permissions once — they both ship in the
 	// DTO and gate which form-data fields this viewer is allowed to see.
-	fieldPermissions := resolveViewerFieldPermissions(bundle, query.UserID)
+	fieldPermissions := resolveViewerFieldPermissions(bundle, query.Viewer.ID)
 
 	detail := &my.InstanceDetail{
 		Instance: my.InstanceInfo{
-			InstanceID:    instance.ID,
-			InstanceNo:    instance.InstanceNo,
-			Title:         instance.Title,
-			FlowID:        instance.FlowID,
-			FlowCode:      instance.FlowCode,
-			FlowName:      flow.Name,
-			FlowIcon:      flow.Icon,
-			Labels:        flow.Labels,
-			Applicant:     instance.Applicant(),
-			Status:        string(instance.Status),
-			CurrentNodeID: instance.CurrentNodeID,
-			BusinessRef:   instance.BusinessRef,
-			FormData:      stripHiddenFormData(instance.FormData, fieldPermissions),
-			CreatedAt:     instance.CreatedAt,
-			FinishedAt:    instance.FinishedAt,
+			InstanceID:      instance.ID,
+			InstanceNo:      instance.InstanceNo,
+			Title:           instance.Title,
+			FlowID:          instance.FlowID,
+			FlowCode:        instance.FlowCode,
+			FlowName:        flow.Name,
+			FlowIcon:        flow.Icon,
+			Labels:          flow.Labels,
+			Applicant:       instance.Applicant(),
+			Status:          string(instance.Status),
+			CurrentNodeID:   instance.CurrentNodeID,
+			CurrentNodeName: bundle.currentNodeName(),
+			BusinessRef:     instance.BusinessRef,
+			BusinessKind:    instance.BusinessKind,
+			VoidPolicy:      flow.VoidPolicy, VoidFlowCode: flow.VoidFlowCode,
+			FormData:   stripHiddenFormData(instance.FormData, fieldPermissions),
+			Globals:    h.formGlobals.Visible(instance.FlowCode, instance.Globals),
+			CreatedAt:  instance.CreatedAt,
+			FinishedAt: instance.FinishedAt,
 		},
 		FormSchema:       bundle.FormSchema,
 		Timeline:         buildInstanceTimeline(bundle),
 		FlowGraph:        buildInstanceFlowGraph(bundle),
-		AvailableActions: h.computeActions(instance, bundle.Tasks, bundle.FlowNodes, query.UserID),
+		AvailableActions: h.computeActions(instance, bundle.Tasks, bundle.FlowNodes, query.Viewer.ID),
 		FieldPermissions: fieldPermissions,
-		MyTask:           buildViewerTask(bundle, query.UserID),
+		MyTask:           buildViewerTask(bundle, query.Viewer.ID),
 	}
 
-	if instance.CurrentNodeID != nil {
-		if name, ok := bundle.NodeNameMap[*instance.CurrentNodeID]; ok {
-			detail.Instance.CurrentNodeName = &name
+	detail.VoidRecord, detail.VoidRequest, err = loadVoidDetail(ctx, db, &instance)
+	if err != nil {
+		return nil, err
+	}
+
+	if canOfferVoid(bundle, h.registry, detail.VoidRequest, approval.VoidApproval) {
+		ok, err := canRequestVoid(ctx, db, h.validation, bundle, query)
+		if err != nil {
+			return nil, err
 		}
+
+		if ok {
+			detail.AvailableActions = append(detail.AvailableActions, "request_void")
+		}
+	}
+
+	detail.Annotations, err = loadAnnotations(ctx, db, bundle, service.NewAnnotationViewer(instance.ApplicantID, query.Viewer.ID, bundle.Tasks))
+	if err != nil {
+		return nil, err
+	}
+
+	detail.BusinessView, err = h.registry.View(ctx, db, &approval.ViewContext{Instance: &instance, Viewer: query.Viewer, Participation: participation, FieldPermissions: fieldPermissions})
+	if err != nil {
+		return nil, err
 	}
 
 	return detail, nil

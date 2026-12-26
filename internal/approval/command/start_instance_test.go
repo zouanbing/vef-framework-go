@@ -11,6 +11,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/config"
 	"github.com/coldsmirk/vef-framework-go/contextx"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/binding"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/command"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/engine"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
@@ -28,29 +29,66 @@ func init() {
 	})
 }
 
-// MockInstanceNoGenerator is a test implementation of InstanceNoGenerator.
+// MockInstanceNoGenerator is a test implementation of InstanceNoGenerator. It
+// records the tenant of every number it hands out.
 type MockInstanceNoGenerator struct {
 	counter int
+	tenants []string
 }
 
-func (g *MockInstanceNoGenerator) Generate(context.Context, string) (string, error) {
+func (g *MockInstanceNoGenerator) Generate(_ context.Context, tenantID, _ string) (string, error) {
 	g.counter++
+	g.tenants = append(g.tenants, tenantID)
 
 	return fmt.Sprintf("TEST-%d", g.counter), nil
 }
 
-// FixedBusinessRefProvider returns one configured business reference.
-type FixedBusinessRefProvider struct {
-	Ref string
+type StubBusinessHandler struct {
+	approval.BusinessHandler
+
+	descriptor approval.BusinessKindDescriptor
+	action     func(context.Context, orm.DB, *approval.TaskActionContext) (*approval.TaskActionOutcome, error)
+	view       func(context.Context, orm.DB, *approval.ViewContext) (any, error)
+	submit     func(context.Context, orm.DB, *approval.SubmissionContext) (*approval.Submission, error)
 }
 
-func (p *FixedBusinessRefProvider) OnInstanceCreated(
-	context.Context,
-	orm.DB,
-	*approval.Flow,
-	*approval.Instance,
-) (string, error) {
-	return p.Ref, nil
+func (h StubBusinessHandler) Describe() approval.BusinessKindDescriptor {
+	if h.descriptor.Kind != "" {
+		return h.descriptor
+	}
+
+	return approval.BusinessKindDescriptor{Kind: "order", Label: "Order"}
+}
+
+func (h StubBusinessHandler) Submit(ctx context.Context, db orm.DB, sc *approval.SubmissionContext) (*approval.Submission, error) {
+	if h.submit != nil {
+		return h.submit(ctx, db, sc)
+	}
+
+	if sc.BusinessRef == nil {
+		return nil, approval.ErrBusinessRefRequired
+	}
+
+	return &approval.Submission{BusinessRef: *sc.BusinessRef, FormData: sc.FormData}, nil
+}
+
+func (h StubBusinessHandler) OnTaskAction(ctx context.Context, db orm.DB, ac *approval.TaskActionContext) (*approval.TaskActionOutcome, error) {
+	return h.action(ctx, db, ac)
+}
+
+func (h StubBusinessHandler) View(ctx context.Context, db orm.DB, vc *approval.ViewContext) (any, error) {
+	return h.view(ctx, db, vc)
+}
+
+func testRegistry(h approval.BusinessHandler) *business.Registry {
+	r, err := business.NewRegistry([]approval.BusinessHandler{h}, func(d approval.BusinessKindDescriptor) error {
+		return service.NewFlowDefinitionService().ValidateFormFields(d.FormFields)
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	return r
 }
 
 // StartInstanceTestSuite tests the StartInstanceHandler.
@@ -75,7 +113,7 @@ func (s *StartInstanceTestSuite) SetupSuite() {
 		s.db,
 		eventtest.NewFakeBus(),
 		command.NewStartInstanceHandler(s.db, eng, &MockInstanceNoGenerator{}, validSvc,
-			binding.NewNoopRefProvider(), s.projector, nil),
+			testRegistry(StubBusinessHandler{}), s.projector, nil),
 	)
 }
 
@@ -172,6 +210,102 @@ func (s *StartInstanceTestSuite) TestStartWithFormData() {
 	s.Assert().NotNil(instance.FormData, "Should store form data")
 }
 
+// TestStartStoresUntouchedBooleanAsFalse pins the boolean contract at the
+// write boundary: a switch nobody touched (absent or null) is stored as false,
+// so a condition comparing it against false routes, and a required boolean
+// must be checked rather than merely present.
+func (s *StartInstanceTestSuite) TestStartStoresUntouchedBooleanAsFalse() {
+	setPublishedFormFields(s.T(), s.ctx, s.db, s.fixture.VersionID, []approval.FormFieldDefinition{
+		{Key: "urgent", Kind: approval.FieldBoolean, Label: "Urgent"},
+		{Key: "followUp", Kind: approval.FieldBoolean, Label: "Follow-up"},
+		{Key: "consent", Kind: approval.FieldBoolean, Label: "Consent", IsRequired: true},
+	})
+	defer setPublishedFormFields(s.T(), s.ctx, s.db, s.fixture.VersionID, nil)
+
+	applicant := approval.UserInfo{ID: "user-3", Name: "User Three"}
+
+	s.Run("UntouchedBecomesFalse", func() {
+		instance, err := s.handler.Handle(s.ctx, command.StartInstanceCmd{
+			FlowCode:  "apv-cmd-test-flow",
+			Applicant: applicant,
+			FormData:  map[string]any{"followUp": nil, "consent": true},
+			Caller:    approval.SystemCaller,
+		})
+		s.Require().NoError(err, "Should start with an untouched boolean")
+
+		var stored approval.Instance
+		s.Require().NoError(s.db.NewSelect().Model(&stored).
+			Where(func(cb orm.ConditionBuilder) { cb.PKEquals(instance.ID) }).
+			Scan(s.ctx), "Should reload the started instance")
+		s.Assert().Equal(false, stored.FormData["urgent"], "An absent boolean should be stored as false")
+		s.Assert().Equal(false, stored.FormData["followUp"], "A null boolean should be stored as false")
+		s.Assert().Equal(true, stored.FormData["consent"], "An answered boolean should be stored as given")
+	})
+
+	s.Run("RequiredMustBeChecked", func() {
+		_, err := s.handler.Handle(s.ctx, command.StartInstanceCmd{
+			FlowCode:  "apv-cmd-test-flow",
+			Applicant: applicant,
+			FormData:  map[string]any{"consent": false},
+			Caller:    approval.SystemCaller,
+		})
+
+		var re result.Error
+		s.Require().ErrorAs(err, &re, "An unchecked required boolean should fail validation")
+		s.Assert().Equal(approval.ErrCodeFormValidationFailed, re.Code, "Should carry the form validation error code")
+	})
+}
+
+// TestStartHonorsStartNodePermissions pins that the server, not the page,
+// decides what an applicant submits: a field the start node keeps from them is
+// neither required of them nor taken from them, and one it marks required must
+// be filled even where the form leaves it optional.
+func (s *StartInstanceTestSuite) TestStartHonorsStartNodePermissions() {
+	setPublishedFormFields(s.T(), s.ctx, s.db, s.fixture.VersionID, []approval.FormFieldDefinition{
+		{Key: "reason", Kind: approval.FieldInput, Label: "Reason"},
+		{Key: "approvedAmount", Kind: approval.FieldNumber, Label: "Approved amount", IsRequired: true},
+		{Key: "riskLevel", Kind: approval.FieldInput, Label: "Risk level", IsRequired: true},
+	})
+	setStartFieldPermissions(s.T(), s.ctx, s.db, s.fixture.VersionID, map[string]approval.Permission{
+		"reason":         approval.PermissionRequired,
+		"approvedAmount": approval.PermissionVisible,
+		"riskLevel":      approval.PermissionHidden,
+	})
+
+	defer func() {
+		setPublishedFormFields(s.T(), s.ctx, s.db, s.fixture.VersionID, nil)
+		setStartFieldPermissions(s.T(), s.ctx, s.db, s.fixture.VersionID, nil)
+	}()
+
+	start := func(formData map[string]any) (*approval.Instance, error) {
+		return s.handler.Handle(s.ctx, command.StartInstanceCmd{
+			FlowCode:  "apv-cmd-test-flow",
+			Applicant: approval.UserInfo{ID: "user-permissions", Name: "Applicant"},
+			FormData:  formData,
+			Caller:    approval.SystemCaller,
+		})
+	}
+
+	s.Run("DropsWhatTheApplicantMayNotWrite", func() {
+		instance, err := start(map[string]any{"reason": "Travel", "approvedAmount": 9999, "riskLevel": "low"})
+		s.Require().NoError(err, "Fields kept from the applicant must not be required of them")
+
+		var stored approval.Instance
+		s.Require().NoError(s.db.NewSelect().Model(&stored).
+			Where(func(cb orm.ConditionBuilder) { cb.PKEquals(instance.ID) }).
+			Scan(s.ctx), "Should reload the started instance")
+		s.Assert().Equal(map[string]any{"reason": "Travel"}, stored.FormData, "Only the writable field should be stored")
+	})
+
+	s.Run("EnforcesRequired", func() {
+		_, err := start(map[string]any{"reason": " "})
+
+		var re result.Error
+		s.Require().ErrorAs(err, &re, "A field the start node requires must be filled")
+		s.Assert().Equal(approval.ErrCodeFormValidationFailed, re.Code, "Should carry the form validation error code")
+	})
+}
+
 func (s *StartInstanceTestSuite) TestStartShouldRenderTemplateWithCompatibleKeys() {
 	defer func() {
 		_, err := s.db.NewUpdate().
@@ -237,35 +371,32 @@ func businessBindingForTable(table string) *approval.BusinessBindingConfig {
 	}
 }
 
-// flipFlowToBusinessBinding points the fixture flow and its published version
-// snapshot at table and returns a restore func for the standalone baseline.
+// flipFlowToBusinessBinding makes the fixture flow a business flow whose
+// published version froze a binding to table, and returns a restore func for
+// the form-flow baseline.
 func (s *StartInstanceTestSuite) flipFlowToBusinessBinding(table string) func() {
 	s.T().Helper()
 
-	flow := &approval.Flow{
-		BindingMode:     approval.BindingBusiness,
-		BusinessBinding: businessBindingForTable(table),
-	}
-	flow.ID = s.fixture.FlowID
-	_, err := s.db.NewUpdate().Model(flow).Select("binding_mode", "business_binding").WherePK().Exec(s.ctx)
-	s.Require().NoError(err, "Should flip the fixture flow to a business binding")
+	kind := approval.BusinessKind("order")
+	_, err := s.db.NewUpdate().Model((*approval.Flow)(nil)).Set("business_kind", kind).
+		Where(func(cb orm.ConditionBuilder) { cb.PKEquals(s.fixture.FlowID) }).Exec(s.ctx)
+	s.Require().NoError(err, "Should make the fixture flow a business flow")
 	_, err = s.db.NewUpdate().
 		Model((*approval.FlowVersion)(nil)).
-		Set("business_binding", flow.BusinessBinding).
+		Set("business_kind", kind).Set("business_binding", businessBindingForTable(table)).
 		Where(func(cb orm.ConditionBuilder) { cb.PKEquals(s.fixture.VersionID) }).
 		Exec(s.ctx)
-	s.Require().NoError(err, "Should set the published version binding snapshot")
+	s.Require().NoError(err, "Should freeze the binding into the published version")
 
 	return func() {
 		_, _ = s.db.NewUpdate().
 			Model((*approval.Flow)(nil)).
-			Set("binding_mode", approval.BindingStandalone).
-			Set("business_binding", nil).
+			Set("business_kind", nil).
 			Where(func(cb orm.ConditionBuilder) { cb.PKEquals(s.fixture.FlowID) }).
 			Exec(s.ctx)
 		_, _ = s.db.NewUpdate().
 			Model((*approval.FlowVersion)(nil)).
-			Set("business_binding", nil).
+			Set("business_kind", nil).Set("business_binding", nil).
 			Where(func(cb orm.ConditionBuilder) { cb.PKEquals(s.fixture.VersionID) }).
 			Exec(s.ctx)
 	}
@@ -318,7 +449,7 @@ func (s *StartInstanceTestSuite) TestStartBusinessLinkageWriteBack() {
 	s.Assert().True(finishedAtNull, "The finish time left by the previous round should be cleared")
 }
 
-func (s *StartInstanceTestSuite) TestBusinessRefProviderReplacesBlankInput() {
+func (s *StartInstanceTestSuite) TestBusinessHandlerAllocatesReference() {
 	_, err := s.db.NewRaw(`CREATE TABLE biz_provider_order (
 		id VARCHAR(64) PRIMARY KEY,
 		approval_status VARCHAR(32),
@@ -345,7 +476,11 @@ func (s *StartInstanceTestSuite) TestBusinessRefProviderReplacesBlankInput() {
 			buildTestEngine(s.db),
 			new(MockInstanceNoGenerator),
 			service.NewValidationService(nil),
-			&FixedBusinessRefProvider{Ref: "ord-provider"},
+			testRegistry(StubBusinessHandler{submit: func(_ context.Context, _ orm.DB, sc *approval.SubmissionContext) (*approval.Submission, error) {
+				s.NotEmpty(sc.InstanceID, "ID must be allocated before submission")
+
+				return &approval.Submission{BusinessRef: "ord-provider"}, nil
+			}}),
 			s.projector,
 			nil,
 		),
@@ -478,56 +613,6 @@ func (s *StartInstanceTestSuite) TestBusinessTargetOwnershipAndStaleInstanceFenc
 	s.Assert().Equal(second.ID, owner, "Stale instance must not overwrite the new owner fence")
 }
 
-func (s *StartInstanceTestSuite) TestPublishedVersionKeepsBindingSnapshotAfterFlowEdit() {
-	tables := []string{"biz_snapshot_old", "biz_snapshot_new"}
-	defer func() {
-		for _, table := range tables {
-			_, _ = s.db.NewRaw(`DROP TABLE ` + table).Exec(s.ctx)
-		}
-	}()
-
-	for _, table := range tables {
-		_, err := s.db.NewRaw(`CREATE TABLE ` + table + ` (
-			id VARCHAR(64) PRIMARY KEY,
-			approval_status VARCHAR(32),
-			apv_instance_id VARCHAR(32),
-			apv_started_at TIMESTAMP,
-			apv_finished_at TIMESTAMP
-		)`).Exec(s.ctx)
-
-		s.Require().NoError(err, "Should create business table %s", table)
-
-		_, err = s.db.NewRaw(`INSERT INTO ` + table + ` (id, approval_status)
-			VALUES ('ord-snapshot', 'submitted')`).Exec(s.ctx)
-		s.Require().NoError(err, "Should seed business table %s", table)
-	}
-
-	restore := s.flipFlowToBusinessBinding("biz_snapshot_old")
-	defer restore()
-
-	flow := &approval.Flow{BindingMode: approval.BindingBusiness, BusinessBinding: businessBindingForTable("biz_snapshot_new")}
-	flow.ID = s.fixture.FlowID
-	_, err := s.db.NewUpdate().Model(flow).Select("binding_mode", "business_binding").WherePK().Exec(s.ctx)
-	s.Require().NoError(err, "Should edit the mutable flow binding without touching its published version")
-
-	ref := "ord-snapshot"
-	_, err = s.handler.Handle(s.ctx, command.StartInstanceCmd{
-		FlowCode:    "apv-cmd-test-flow",
-		Applicant:   approval.UserInfo{ID: "snapshot-user", Name: "Snapshot User"},
-		BusinessRef: &ref,
-		Caller:      approval.SystemCaller,
-	})
-	s.Require().NoError(err, "Instance should start against the published binding snapshot")
-
-	var oldStatus, newStatus string
-	s.Require().NoError(s.db.NewRaw(`SELECT approval_status FROM biz_snapshot_old WHERE id = 'ord-snapshot'`).Scan(s.ctx, &oldStatus),
-		"Should read the version-pinned business row")
-	s.Require().NoError(s.db.NewRaw(`SELECT approval_status FROM biz_snapshot_new WHERE id = 'ord-snapshot'`).Scan(s.ctx, &newStatus),
-		"Should read the mutable-flow business row")
-	s.Assert().Equal("running", oldStatus, "Published version should continue writing its binding snapshot")
-	s.Assert().Equal("submitted", newStatus, "Mutable flow edit should not redirect an existing version")
-}
-
 func (s *StartInstanceTestSuite) TestEventualImmediateCompletionProjectsOnlyLatestState() {
 	_, err := s.db.NewRaw(`CREATE TABLE biz_eventual_final (
 		id VARCHAR(64) PRIMARY KEY,
@@ -546,12 +631,12 @@ func (s *StartInstanceTestSuite) TestEventualImmediateCompletionProjectsOnlyLate
 
 	fixture := deployAndPublishFlow(s.T(), s.ctx, s.db, "binding-eventual-final", simpleFlowDef())
 	businessBinding := businessBindingForTable("biz_eventual_final")
-	flow := &approval.Flow{BindingMode: approval.BindingBusiness, BusinessBinding: businessBinding}
-	flow.ID = fixture.FlowID
-	_, err = s.db.NewUpdate().Model(flow).Select("binding_mode", "business_binding").WherePK().Exec(s.ctx)
-	s.Require().NoError(err, "Should configure the immediate-completion flow binding")
+	kind := approval.BusinessKind("order")
+	_, err = s.db.NewUpdate().Model((*approval.Flow)(nil)).Set("business_kind", kind).
+		Where(func(cb orm.ConditionBuilder) { cb.PKEquals(fixture.FlowID) }).Exec(s.ctx)
+	s.Require().NoError(err, "Should make the immediate-completion flow a business flow")
 	_, err = s.db.NewUpdate().Model((*approval.FlowVersion)(nil)).
-		Set("business_binding", businessBinding).
+		Set("business_kind", kind).Set("business_binding", businessBinding).
 		Where(func(cb orm.ConditionBuilder) { cb.PKEquals(fixture.VersionID) }).Exec(s.ctx)
 	s.Require().NoError(err, "Should configure the published binding snapshot")
 
@@ -560,14 +645,14 @@ func (s *StartInstanceTestSuite) TestEventualImmediateCompletionProjectsOnlyLate
 		BatchSize:   10,
 	}}
 	projector := binding.NewProjector(binding.NewIdentityResolver(), binding.NewWriter(), cfg)
-	hooks := engine.NewLifecycleHookRunner(projector, nil)
+	hooks := engine.NewLifecycleHookRunner(projector, nil, nil)
 	eng := buildTestEngineWithHooks(s.db, hooks)
 	start := wrapWithBusAndDB(s.db, eventtest.NewFakeBus(), command.NewStartInstanceHandler(
 		s.db,
 		eng,
 		&MockInstanceNoGenerator{},
 		service.NewValidationService(nil),
-		binding.NewNoopRefProvider(),
+		testRegistry(StubBusinessHandler{}),
 		projector,
 		nil,
 	))

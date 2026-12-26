@@ -57,16 +57,20 @@ func needsResetByCycle(rule *Rule, now timex.DateTime) bool {
 		return true
 	}
 
+	// Period starts are compared with Equal, never ==: two values naming the
+	// same instant can still differ in their Location pointer, and a spurious
+	// difference here resets the counter and reissues serial numbers.
 	last := *rule.LastResetAt
+
 	switch rule.ResetCycle {
 	case ResetDaily:
-		return last.BeginOfDay() != now.BeginOfDay()
+		return !last.BeginOfDay().Equal(now.BeginOfDay())
 	case ResetWeekly:
-		return last.BeginOfWeek() != now.BeginOfWeek()
+		return !last.BeginOfWeek().Equal(now.BeginOfWeek())
 	case ResetMonthly:
-		return last.BeginOfMonth() != now.BeginOfMonth()
+		return !last.BeginOfMonth().Equal(now.BeginOfMonth())
 	case ResetQuarterly:
-		return last.BeginOfQuarter() != now.BeginOfQuarter()
+		return !last.BeginOfQuarter().Equal(now.BeginOfQuarter())
 	case ResetYearly:
 		return last.Year() != now.Year()
 	default:

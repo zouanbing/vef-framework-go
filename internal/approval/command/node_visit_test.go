@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/decimal"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/binding"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/command"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
@@ -56,7 +57,7 @@ func (s *NodeVisitTrailTestSuite) SetupSuite() {
 			eng,
 			&MockInstanceNoGenerator{},
 			validSvc,
-			binding.NewNoopRefProvider(),
+			nil,
 			binding.NewProjector(binding.NewIdentityResolver(), binding.NewWriter(), nil),
 			nil,
 		),
@@ -64,7 +65,7 @@ func (s *NodeVisitTrailTestSuite) SetupSuite() {
 	s.approve = wrapWithBusAndDB(s.db, bus, command.NewApproveTaskHandler(s.db, taskSvc, nodeSvc, validSvc, nil))
 	s.reject = wrapWithBusAndDB(s.db, bus, command.NewRejectTaskHandler(s.db, taskSvc, nodeSvc, validSvc, nil))
 	s.rollback = wrapWithBusAndDB(s.db, bus, command.NewRollbackTaskHandler(s.db, taskSvc, instanceSvc, validSvc, eng, nil))
-	s.resubmit = wrapWithBusAndDB(s.db, bus, command.NewResubmitInstanceHandler(s.db, eng, validSvc, instanceSvc, nil))
+	s.resubmit = wrapWithBusAndDB(s.db, bus, command.NewResubmitInstanceHandler(s.db, eng, validSvc, instanceSvc, nil, nil))
 	s.withdraw = wrapWithBusAndDB(s.db, bus, command.NewWithdrawInstanceHandler(s.db, taskSvc, instanceSvc))
 	s.terminate = wrapWithBusAndDB(s.db, bus, command.NewTerminateInstanceHandler(s.db, taskSvc, instanceSvc))
 }
@@ -254,4 +255,139 @@ func (s *NodeVisitTrailTestSuite) TestTerminateCancelsOpenVisits() {
 	visits := s.loadVisits(instance.ID)
 	s.Require().Len(visits, 2, "Terminate does not extend the trail")
 	s.assertVisit(visits[1], "approval-1", 2, approval.NodeVisitCanceled)
+}
+
+func (s *NodeVisitTrailTestSuite) startTwoStepFlow(code string, a approval.ApprovalNodeData, b approval.NodeData) (*FlowFixture, *approval.Instance) {
+	def := approval.FlowDefinition{
+		Nodes: []approval.NodeDefinition{
+			{ID: "start", Kind: approval.NodeStart, Data: mustMarshal(approval.StartNodeData{Name: "Start"})},
+			{ID: "a", Kind: approval.NodeApproval, Data: mustMarshal(a)},
+			{ID: "b", Kind: b.Kind(), Data: mustMarshal(b)},
+			{ID: "end", Kind: approval.NodeEnd, Data: mustMarshal(approval.EndNodeData{Name: "End"})},
+		},
+		Edges: []approval.EdgeDefinition{
+			{ID: "sa", Source: "start", Target: "a"},
+			{ID: "ab", Source: "a", Target: "b"},
+			{ID: "be", Source: "b", Target: "end"},
+		},
+	}
+	flow := deployAndPublishFlow(s.T(), s.ctx, s.db, code, def)
+	instance, err := s.start.Handle(s.ctx, command.StartInstanceCmd{
+		FlowCode: code + "-flow", Applicant: approval.UserInfo{ID: "applicant"}, Caller: approval.SystemCaller,
+	})
+	s.Require().NoError(err, "Should start the two-step flow")
+
+	return flow, instance
+}
+
+func (s *NodeVisitTrailTestSuite) approvePending(instanceID, user string) {
+	task := s.pendingTask(instanceID, user)
+	_, err := s.approve.Handle(s.ctx, command.ApproveTaskCmd{
+		TaskID: task.ID, Operator: task.Assignee(), Caller: approval.SystemCaller,
+	})
+	s.Require().NoError(err, "The pending seat of %s should approve", user)
+}
+
+func (s *NodeVisitTrailTestSuite) rollBackPending(instanceID, user, targetID string) {
+	task := s.pendingTask(instanceID, user)
+	_, err := s.rollback.Handle(s.ctx, command.RollbackTaskCmd{
+		TaskID: task.ID, Operator: task.Assignee(), TargetNodeID: targetID, Caller: approval.SystemCaller,
+	})
+	s.Require().NoError(err, "The pending seat of %s should roll back", user)
+}
+
+func (s *NodeVisitTrailTestSuite) TestEntryAutoPassCountsCurrentVisit() {
+	flow, instance := s.startTwoStepFlow("visit-ratio", approval.ApprovalNodeData{
+		Name: "A", Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"applicant", "x", "y"}}},
+		PassRule: approval.PassRatio, PassRatio: decimal.NewFromInt(60), SameApplicantAction: approval.SameApplicantAutoPass,
+	}, &approval.ApprovalNodeData{
+		Name: "B", Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"z"}}},
+	})
+
+	s.approvePending(instance.ID, "x")
+	s.rollBackPending(instance.ID, "z", flow.NodeIDs["a"])
+	visits := s.loadVisits(instance.ID)
+	s.Require().Len(visits, 4, "One auto-pass out of three on A's second visit must leave it open")
+	s.Equal(approval.NodeVisitPassed, visits[1].Status, "Two approvals passed A's first visit")
+	s.Equal(approval.NodeVisitActive, visits[3].Status, "Historical approvals must not meet the new visit's threshold")
+	s.Equal(visits[3].ID, s.pendingTask(instance.ID, "x").VisitID, "The prior approver must decide again")
+	s.approvePending(instance.ID, "y")
+	s.Equal(flow.NodeIDs["b"], s.pendingTask(instance.ID, "z").NodeID, "Two current approvals should advance")
+}
+
+func (s *NodeVisitTrailTestSuite) TestConsecutiveApproversFollowVisitTrail() {
+	for _, tc := range []struct{ name, target string }{
+		{"Rollback", "a"},
+		{"Resubmit", "start"},
+	} {
+		s.Run(tc.name, func() {
+			flow, instance := s.startTwoStepFlow("consecutive-"+tc.target, approval.ApprovalNodeData{
+				Name: "A", Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"x", "y"}}},
+				PassRule: approval.PassAny, ConsecutiveApproverAction: approval.ConsecutiveApproverAutoPass,
+			}, &approval.ApprovalNodeData{
+				Name: "B", Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"x", "y", "z"}}},
+				PassRule: approval.PassAll, ConsecutiveApproverAction: approval.ConsecutiveApproverAutoPass, RollbackType: approval.RollbackAny,
+			})
+			s.approvePending(instance.ID, "x")
+			s.approvePending(instance.ID, "y")
+			s.rollBackPending(instance.ID, "z", flow.NodeIDs[tc.target])
+
+			if tc.target == "start" {
+				_, err := s.resubmit.Handle(s.ctx, command.ResubmitInstanceCmd{
+					InstanceID: instance.ID, Operator: instance.Applicant(), Caller: approval.SystemCaller,
+				})
+				s.Require().NoError(err, "Applicant should re-enter the flow")
+			}
+
+			visits := s.loadVisits(instance.ID)
+			s.Equal(approval.NodeVisitReturned, visits[2].Status, "B's partial approvals belong to a returned visit")
+			current := visits[len(visits)-1]
+			s.Require().Equal(flow.NodeIDs["a"], current.NodeID, "A should await a fresh decision after the return")
+			s.Equal(current.ID, s.pendingTask(instance.ID, "x").VisitID, "The previous automatic approval must not carry back")
+			s.Equal(current.ID, s.pendingTask(instance.ID, "y").VisitID, "The previous manual approval must not carry back")
+
+			s.approvePending(instance.ID, "y")
+			s.Equal(flow.NodeIDs["b"], s.pendingTask(instance.ID, "x").NodeID, "X approved only an older visit to A")
+			s.approvePending(instance.ID, "x")
+			s.approvePending(instance.ID, "z")
+			visits = s.loadVisits(instance.ID)
+			s.Equal(flow.NodeIDs["end"], visits[len(visits)-1].NodeID, "Y's approval on A's latest visit should auto-pass its seat on B")
+		})
+	}
+}
+
+func (s *NodeVisitTrailTestSuite) TestHandleInterruptsConsecutiveApproval() {
+	for _, tc := range []struct{ name, target string }{
+		{"RollbackToApproval", "a"},
+		{"RollbackToStart", "start"},
+		{"WithdrawAndResubmit", ""},
+	} {
+		s.Run(tc.name, func() {
+			flow, instance := s.startTwoStepFlow("handle-"+tc.target, approval.ApprovalNodeData{
+				Name: "Review", Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"x"}}},
+				ConsecutiveApproverAction: approval.ConsecutiveApproverAutoPass,
+			}, &approval.HandleNodeData{
+				Name: "Handle", Assignees: []approval.AssigneeDefinition{{Kind: approval.AssigneeUser, IDs: []string{"h"}}},
+			})
+			s.approvePending(instance.ID, "x")
+
+			if tc.target == "" {
+				_, err := s.withdraw.Handle(s.ctx, command.WithdrawInstanceCmd{InstanceID: instance.ID, Operator: instance.Applicant(), Caller: approval.SystemCaller})
+				s.Require().NoError(err, "Should withdraw at an active handle visit")
+			} else {
+				// HandleNodeData has no designer rollback options; exercise a persisted handle that permits rollback.
+				_, err := s.db.NewUpdate().Model(&approval.FlowNode{ID: flow.NodeIDs["b"]}).
+					Set("is_rollback_allowed", true).Set("rollback_type", approval.RollbackAny).WherePK().Exec(s.ctx)
+				s.Require().NoError(err, "Should enable rollback on the persisted handle node")
+				s.rollBackPending(instance.ID, "h", flow.NodeIDs[tc.target])
+			}
+
+			if tc.target != "a" {
+				_, err := s.resubmit.Handle(s.ctx, command.ResubmitInstanceCmd{InstanceID: instance.ID, Operator: instance.Applicant(), Caller: approval.SystemCaller})
+				s.Require().NoError(err, "Applicant should be able to resubmit")
+			}
+
+			s.Equal(flow.NodeIDs["a"], s.pendingTask(instance.ID, "x").NodeID, "An interrupted handle visit cannot pass the earlier reviewer's seat")
+		})
+	}
 }

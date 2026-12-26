@@ -22,6 +22,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/internal/approval/storage"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/strategy"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/timeout"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/voiding"
 )
 
 // Module is the approval workflow engine module.
@@ -31,7 +32,7 @@ var Module = fx.Module(
 	// The built-in form-schema parser (vef-framework-react form-editor);
 	// hosts replace it wholesale with vef.ProvideApprovalFormSchemaParser.
 	fx.Provide(formeditor.NewParser),
-
+	fx.Provide(fx.Annotate(voiding.NewRuntime, fx.ParamTags(`group:"vef:approval:business_handlers"`, ``, ``, `group:"vef:approval:lifecycle_hooks"`))),
 	auth.Module,
 	strategy.Module,
 	behavior.Module,

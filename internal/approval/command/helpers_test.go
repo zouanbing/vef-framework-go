@@ -186,6 +186,23 @@ func setPublishedFormFields(t testing.TB, ctx context.Context, db orm.DB, versio
 	require.NoError(t, err, "Should update published form fields")
 }
 
+// setStartFieldPermissions updates what the fixture version's start node lets
+// the applicant do with each form field.
+//
+//nolint:revive // t testing.TB is conventionally the first parameter in test helpers
+func setStartFieldPermissions(t testing.TB, ctx context.Context, db orm.DB, versionID string, permissions map[string]approval.Permission) {
+	t.Helper()
+
+	_, err := db.NewUpdate().
+		Model((*approval.FlowNode)(nil)).
+		Set("field_permissions", permissions).
+		Where(func(cb orm.ConditionBuilder) {
+			cb.Equals("flow_version_id", versionID).Equals("kind", approval.NodeStart)
+		}).
+		Exec(ctx)
+	require.NoError(t, err, "Should update the start node's field permissions")
+}
+
 // formEditorWidget is one simplified widget spec consumed by
 // formEditorSchemaJSON: the designer widget type, the bound key, and the few
 // value-bearing props the command tests exercise. Columns holds a subform's
@@ -393,6 +410,10 @@ func buildTestEngine(db orm.DB) *engine.FlowEngine {
 // buildTestEngineWithHooks is the production-shaped variant used by tests that
 // exercise engine-owned transition hooks such as business projection.
 func buildTestEngineWithHooks(db orm.DB, hooks *engine.LifecycleHookRunner) *engine.FlowEngine {
+	return buildTestEngineWithUsers(db, hooks, nil)
+}
+
+func buildTestEngineWithUsers(db orm.DB, hooks *engine.LifecycleHookRunner, users approval.UserInfoResolver) *engine.FlowEngine {
 	passRules := []approval.PassRuleStrategy{
 		strategy.NewAllPassStrategy(),
 		strategy.NewAnyPassStrategy(),
@@ -400,7 +421,7 @@ func buildTestEngineWithHooks(db orm.DB, hooks *engine.LifecycleHookRunner) *eng
 		strategy.NewFixedCountPassStrategy(),
 	}
 
-	registry := strategy.NewStrategyRegistry(passRules, nil, mustAssigneeComposite(), mustCCComposite(), nil)
+	registry := strategy.NewStrategyRegistry(passRules, []approval.ConditionEvaluator{strategy.NewFieldConditionEvaluator()}, mustAssigneeComposite(), mustCCComposite(), nil)
 
 	processors := []engine.NodeProcessor{
 		engine.NewStartProcessor(),
@@ -411,14 +432,14 @@ func buildTestEngineWithHooks(db orm.DB, hooks *engine.LifecycleHookRunner) *eng
 		engine.NewCCProcessor(mustCCComposite()),
 	}
 
-	return engine.NewFlowEngine(registry, processors, eventtest.NewFakeBus(), nil, hooks,
-		engine.NewFlowCache(db, cache.NewMemory[*engine.CompiledFlow]()))
+	return engine.NewFlowEngine(registry, processors, eventtest.NewFakeBus(), users, hooks,
+		engine.NewFlowCache(db, cache.NewMemory[*engine.CompiledFlow]()), nil)
 }
 
 // buildTestServices creates the standard service instances for command tests.
 func buildTestServices(eng *engine.FlowEngine) (*service.TaskService, *service.NodeService, *service.ValidationService) {
 	taskSvc := service.NewTaskService()
-	nodeSvc := service.NewNodeService(eng, eventtest.NewFakeBus(), taskSvc, nil, mustCCComposite())
+	nodeSvc := service.NewNodeService(eng, eventtest.NewFakeBus(), taskSvc, nil, mustCCComposite(), nil)
 	validSvc := service.NewValidationService(mustInitiatorComposite(nil))
 
 	return taskSvc, nodeSvc, validSvc
@@ -458,7 +479,6 @@ func setupMinimalFixture(t testing.TB, ctx context.Context, db orm.DB, code stri
 		CategoryID:             category.ID,
 		Code:                   code,
 		Name:                   code + " Flow",
-		BindingMode:            approval.BindingStandalone,
 		IsAllInitiationAllowed: true,
 		InstanceTitleTemplate:  "Test",
 		IsActive:               true,
@@ -486,8 +506,24 @@ func setupMinimalFixture(t testing.TB, ctx context.Context, db orm.DB, code stri
 //
 //nolint:revive // t testing.TB is conventionally the first parameter in test helpers
 func deployAndPublishFlow(t testing.TB, ctx context.Context, db orm.DB, code string, def approval.FlowDefinition) *FlowFixture {
+	return deployAndPublishFlowIn(t, ctx, db, approval.DefaultTenantID, false, code, def)
+}
+
+// deployAndPublishFlowIn is deployAndPublishFlow for a flow — and its
+// category — owned by tenantID, offered to every tenant when isShared.
+//
+//nolint:revive // t testing.TB is conventionally the first parameter in test helpers
+func deployAndPublishFlowIn(
+	t testing.TB,
+	ctx context.Context,
+	db orm.DB,
+	tenantID string,
+	isShared bool,
+	code string,
+	def approval.FlowDefinition,
+) *FlowFixture {
 	category := &approval.FlowCategory{
-		TenantID: "default",
+		TenantID: tenantID,
 		Code:     code + "-cat",
 		Name:     code + " Category",
 	}
@@ -495,11 +531,11 @@ func deployAndPublishFlow(t testing.TB, ctx context.Context, db orm.DB, code str
 	require.NoError(t, err, "Should insert test category")
 
 	flow := &approval.Flow{
-		TenantID:               "default",
+		TenantID:               tenantID,
+		IsShared:               isShared,
 		CategoryID:             category.ID,
 		Code:                   code + "-flow",
 		Name:                   code + " Flow",
-		BindingMode:            approval.BindingStandalone,
 		IsAllInitiationAllowed: true,
 		InstanceTitleTemplate:  code + " {{.instanceNo}}",
 		IsActive:               true,
@@ -507,19 +543,17 @@ func deployAndPublishFlow(t testing.TB, ctx context.Context, db orm.DB, code str
 	_, err = db.NewInsert().Model(flow).Exec(ctx)
 	require.NoError(t, err, "Should insert test flow")
 
-	deployHandler := command.NewDeployFlowHandler(db, service.NewFlowDefinitionService(), formeditor.NewParser())
+	deployHandler := command.NewDeployFlowHandler(db, service.NewFlowDefinitionService(), formeditor.NewParser(), nil, nil, newTestBindingValidator())
 	version, err := deployHandler.Handle(ctx, command.DeployFlowCmd{
 		FlowID:         flow.ID,
 		FlowDefinition: def,
-		Caller:         approval.SystemCaller,
 	})
 	require.NoError(t, err, "Should deploy flow")
 
-	publishHandler := command.NewPublishVersionHandler(db, nil, nil)
+	publishHandler := command.NewPublishVersionHandler(db, nil)
 	_, err = publishHandler.Handle(ctx, command.PublishVersionCmd{
 		VersionID:  version.ID,
 		OperatorID: "admin",
-		Caller:     approval.SystemCaller,
 	})
 	require.NoError(t, err, "Should publish version")
 
@@ -561,7 +595,7 @@ func deleteAll(ctx context.Context, db orm.DB, models ...any) {
 // Used in TearDownTest for suites that operate on runtime data.
 func cleanRuntimeData(ctx context.Context, db orm.DB) {
 	deleteAll(ctx, db,
-
+		(*approval.VoidRecord)(nil),
 		(*approval.ActionLog)(nil),
 		(*approval.UrgeRecord)(nil),
 		(*approval.CCRecord)(nil),
@@ -576,6 +610,7 @@ func cleanRuntimeData(ctx context.Context, db orm.DB) {
 func cleanAllApprovalData(ctx context.Context, db orm.DB) {
 	cleanRuntimeData(ctx, db)
 	deleteAll(ctx, db,
+		(*approval.FormStorage)(nil),
 		(*approval.FlowEdge)(nil),
 		(*approval.FlowNodeCC)(nil),
 		(*approval.FlowNodeAssignee)(nil),

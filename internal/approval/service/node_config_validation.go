@@ -34,8 +34,9 @@ func (s *FlowDefinitionService) validateNodeConfig(nodeID string, data approval.
 
 // validateHandleNodeData applies the shared task-node checks plus the
 // handle-specific restriction: a handle node performs work, it is not a
-// decision point, so neither its execution type nor its timeout action may
-// reject the whole instance. The designer offers the same narrowed sets.
+// decision point, so none of its execution type, timeout action and
+// empty-assignee action may reject the whole instance. The designer offers the
+// same narrowed sets.
 func (s *FlowDefinitionService) validateHandleNodeData(nodeID string, data *approval.HandleNodeData) error {
 	if err := s.validateTaskNodeData(nodeID, &data.TaskNodeData); err != nil {
 		return err
@@ -47,6 +48,10 @@ func (s *FlowDefinitionService) validateHandleNodeData(nodeID string, data *appr
 
 	if data.TimeoutAction == approval.TimeoutActionAutoReject {
 		return fmt.Errorf("%w: node %q", errHandleTimeoutAutoReject, nodeID)
+	}
+
+	if data.EmptyAssigneeAction == approval.EmptyAssigneeAutoReject {
+		return fmt.Errorf("%w: node %q", errHandleEmptyAutoReject, nodeID)
 	}
 
 	return nil
@@ -147,6 +152,13 @@ func (s *FlowDefinitionService) validateTaskNodeData(nodeID string, data *approv
 
 	if data.TimeoutAction != "" && !data.TimeoutAction.IsValid() {
 		return fmt.Errorf("%w: %q in node %q", errInvalidTimeoutAction, data.TimeoutAction, nodeID)
+	}
+
+	// Without node admins a timeout escalation would only ever degrade to a
+	// timeout notice. A node without a deadline never times out, so the
+	// action is inert there and needs nothing.
+	if data.TimeoutHours > 0 && data.TimeoutAction == approval.TimeoutActionTransferAdmin && len(data.AdminUserIDs) == 0 {
+		return fmt.Errorf("%w: node %q", errTimeoutAdminUsersRequired, nodeID)
 	}
 
 	if err := s.validateAssigneeDefinitions(nodeID, data.Assignees); err != nil {
@@ -283,14 +295,14 @@ func validateCondition(nodeID, branchID string, cond approval.Condition) error {
 // from AggregateKind.FoldsColumn, so a new kind declares its shape once).
 // Whether the kind is registered, the subject is a table field, and the
 // column a numeric column all need service state or the form schema and are
-// checked by ValidateConditionAggregates at deploy.
+// checked by ValidateConditionFields at deploy.
 func validateConditionAggregateShape(nodeID, branchID string, cond approval.Condition) error {
 	if cond.Aggregate == "" {
 		return nil
 	}
 
 	// Whether the kind is REGISTERED is a service-level concern checked by
-	// ValidateConditionAggregates against the boot-registered aggregator set
+	// ValidateConditionFields against the boot-registered aggregator set
 	// — a closed enum gate here would break host-supplied aggregates.
 	switch cond.Operator {
 	case approval.OperatorEquals, approval.OperatorNotEquals,

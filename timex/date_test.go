@@ -6,7 +6,23 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestEndOfMonthFromLastDay(t *testing.T) {
+	for _, start := range []time.Time{
+		MakeTime(2025, 1, 31, 15, 0, 0),
+		MakeTime(2024, 2, 29, 15, 0, 0),
+		MakeTime(2025, 12, 31, 15, 0, 0),
+	} {
+		t.Run(start.Format(time.DateOnly), func(t *testing.T) {
+			midnight := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())
+			assert.True(t, DateOf(start).EndOfMonth().Unwrap().Equal(midnight), "a month's last date stays in that month")
+			want := midnight.AddDate(0, 0, 1).Add(-time.Nanosecond)
+			assert.True(t, Of(start).EndOfMonth().Unwrap().Equal(want), "the last instant belongs to the original month")
+		})
+	}
+}
 
 func TestDateOf(t *testing.T) {
 	now := MakeTime(2023, 12, 25, 14, 30, 45)
@@ -455,6 +471,14 @@ func TestDateScan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDateScanReadsInLocalZone(t *testing.T) {
+	var date Date
+
+	require.NoError(t, date.Scan(MakeTimeUTC(2023, 12, 25, 0, 0, 0)), "Should scan a driver-decoded date")
+	assert.Equal(t, time.Local, date.Unwrap().Location(), "Scanned date should read in the local zone")
+	assert.True(t, MakeTime(2023, 12, 25, 0, 0, 0).Equal(date.Unwrap()), "Scanned date should be local midnight of the stored date")
 }
 
 func TestDateJSONRoundTrip(t *testing.T) {

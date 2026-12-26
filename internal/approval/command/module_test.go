@@ -27,6 +27,7 @@ func TestRegisterHandlers(t *testing.T) {
 		new(PublishVersionHandler),
 		new(UpdateFlowHandler),
 		new(ToggleFlowActiveHandler),
+		new(AssignFlowBusinessKindHandler),
 		new(ApproveTaskHandler),
 		new(RejectTaskHandler),
 		new(TransferTaskHandler),
@@ -35,12 +36,14 @@ func TestRegisterHandlers(t *testing.T) {
 		new(WithdrawInstanceHandler),
 		new(ResubmitInstanceHandler),
 		new(AddCCHandler),
+		new(SaveAnnotationHandler), new(DeleteAnnotationHandler),
 		new(MarkCCReadHandler),
 		new(AddAssigneeHandler),
 		new(RemoveAssigneeHandler),
 		new(UrgeTaskHandler),
-		new(TerminateInstanceHandler),
+		new(VoidInstanceHandler), new(TerminateInstanceHandler),
 		new(ReassignTaskHandler),
+		new(ApplyHandoversHandler),
 		new(RetryBusinessProjectionHandler),
 	)
 
@@ -51,6 +54,27 @@ func TestRegisterHandlers(t *testing.T) {
 		name string
 		send func() error
 	}{
+		{"SaveAnnotation", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[SaveAnnotationCmd, *approval.AnnotationView](context.Background(), bus, SaveAnnotationCmd{})
+
+			return err
+		}},
+		{"DeleteAnnotation", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[DeleteAnnotationCmd, cqrs.Unit](context.Background(), bus, DeleteAnnotationCmd{})
+
+			return err
+		}},
+		{"VoidInstance", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[VoidInstanceCmd, cqrs.Unit](context.Background(), bus, VoidInstanceCmd{})
+
+			return err
+		}},
 		{"CreateFlow", func() (err error) {
 			defer recoverDispatch(&err)
 
@@ -83,6 +107,13 @@ func TestRegisterHandlers(t *testing.T) {
 			defer recoverDispatch(&err)
 
 			_, err = cqrs.Send[ToggleFlowActiveCmd, cqrs.Unit](context.Background(), bus, ToggleFlowActiveCmd{})
+
+			return err
+		}},
+		{"AssignFlowBusinessKind", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[AssignFlowBusinessKindCmd, *approval.Flow](context.Background(), bus, AssignFlowBusinessKindCmd{})
 
 			return err
 		}},
@@ -181,6 +212,11 @@ func TestRegisterHandlers(t *testing.T) {
 			defer recoverDispatch(&err)
 
 			_, err = cqrs.Send[ReassignTaskCmd, cqrs.Unit](context.Background(), bus, ReassignTaskCmd{})
+
+			return err
+		}},
+		{"ApplyHandovers", func() error {
+			_, err := cqrs.Send[ApplyHandoversCmd, *approval.HandoverReport](context.Background(), bus, ApplyHandoversCmd{})
 
 			return err
 		}},

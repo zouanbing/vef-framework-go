@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/orm"
 )
 
@@ -74,7 +76,7 @@ func TestLifecycleHookRunnerOnInstanceCreated(t *testing.T) {
 		runner := NewLifecycleHookRunner(nil, []approval.InstanceLifecycleHook{
 			&RecordingHook{name: "a", log: &log},
 			&RecordingHook{name: "b", log: &log},
-		})
+		}, nil)
 		err := runner.OnInstanceCreated(context.Background(), nil, &approval.Instance{})
 
 		assert.NoError(t, err, "Should run without error")
@@ -90,7 +92,7 @@ func TestLifecycleHookRunnerOnInstanceCreated(t *testing.T) {
 		runner := NewLifecycleHookRunner(nil, []approval.InstanceLifecycleHook{
 			&RecordingHook{name: "a", log: &log, createdErr: boom},
 			&RecordingHook{name: "b", log: &log},
-		})
+		}, nil)
 		err := runner.OnInstanceCreated(context.Background(), nil, &approval.Instance{})
 
 		assert.ErrorIs(t, err, boom, "Should propagate first error")
@@ -114,7 +116,7 @@ func TestLifecycleHookRunnerOnInstanceTransition(t *testing.T) {
 		runner := NewLifecycleHookRunner(&RecordingProjector{log: &log}, []approval.InstanceLifecycleHook{
 			&RecordingHook{name: "a", log: &log, lastFrom: &seenFrom, lastTo: &seenTo, lastInstanceID: &seenID},
 			&RecordingHook{name: "b", log: &log},
-		})
+		}, nil)
 
 		instance := new(approval.Instance)
 		instance.ID = "inst-1"
@@ -136,7 +138,7 @@ func TestLifecycleHookRunnerOnInstanceTransition(t *testing.T) {
 		boom := errors.New("projection failed")
 		runner := NewLifecycleHookRunner(&RecordingProjector{log: &log, err: boom}, []approval.InstanceLifecycleHook{
 			&RecordingHook{name: "a", log: &log},
-		})
+		}, nil)
 
 		err := runner.OnInstanceTransition(context.Background(), nil, new(approval.Instance), approval.InstanceRunning, approval.InstanceApproved)
 		assert.ErrorIs(t, err, boom, "Projection failure should abort the caller transaction")
@@ -152,7 +154,7 @@ func TestLifecycleHookRunnerOnInstanceTransition(t *testing.T) {
 		runner := NewLifecycleHookRunner(nil, []approval.InstanceLifecycleHook{
 			&RecordingHook{name: "a", log: &log, transitionErr: boom},
 			&RecordingHook{name: "b", log: &log},
-		})
+		}, nil)
 
 		err := runner.OnInstanceTransition(context.Background(), nil, new(approval.Instance), approval.InstanceRunning, approval.InstanceReturned)
 		assert.ErrorIs(t, err, boom, "Should propagate first error")
@@ -166,7 +168,7 @@ func TestLifecycleHookRunnerOnInstanceTransition(t *testing.T) {
 
 		runner := NewLifecycleHookRunner(nil, []approval.InstanceLifecycleHook{
 			&RecordingHook{name: "a", log: &log},
-		})
+		}, nil)
 
 		err := runner.OnInstanceTransition(context.Background(), nil, new(approval.Instance), approval.InstanceReturned, approval.InstanceRunning)
 		assert.NoError(t, err, "Missing projector should be a no-op for non-binding test fixtures")
@@ -181,4 +183,41 @@ func TestLifecycleHookRunnerOnInstanceTransition(t *testing.T) {
 		err := runner.OnInstanceTransition(context.Background(), nil, new(approval.Instance), approval.InstanceRunning, approval.InstanceApproved)
 		assert.NoError(t, err, "A nil runner must be callable so fixtures can pass hooks=nil")
 	})
+}
+
+type ScopedHook struct {
+	approval.BusinessHandler
+	*RecordingHook
+}
+
+func (ScopedHook) Describe() approval.BusinessKindDescriptor {
+	return approval.BusinessKindDescriptor{Kind: "order", Label: "Order"}
+}
+
+func TestScopedLifecycleHook(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind *approval.BusinessKind
+		want []string
+	}{
+		{"Matching", new(approval.BusinessKind("order")), []string{"scoped:created", "global:created", "scoped:transition", "global:transition"}},
+		{"Other", new(approval.BusinessKind("meeting")), []string{"global:created", "global:transition"}},
+		{"Form", nil, []string{"global:created", "global:transition"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log []string
+
+			r, err := business.NewRegistry(
+				[]approval.BusinessHandler{ScopedHook{RecordingHook: &RecordingHook{name: "scoped", log: &log}}},
+				func(approval.BusinessKindDescriptor) error { return nil },
+			)
+			require.NoError(t, err, "Should register a handler with lifecycle hooks")
+
+			runner := NewLifecycleHookRunner(nil, []approval.InstanceLifecycleHook{&RecordingHook{name: "global", log: &log}}, r)
+			inst := &approval.Instance{BusinessKind: tc.kind}
+			require.NoError(t, runner.OnInstanceCreated(t.Context(), nil, inst), "Should dispatch creation")
+			require.NoError(t, runner.OnInstanceTransition(t.Context(), nil, inst, approval.InstanceRunning, approval.InstanceApproved), "Should dispatch transition")
+			require.Equal(t, tc.want, log, "Scoped hooks run once, before global hooks and only on matching instances")
+		})
+	}
 }

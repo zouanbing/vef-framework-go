@@ -21,6 +21,7 @@ type NodeService struct {
 	taskSvc      *TaskService
 	userResolver approval.UserInfoResolver
 	ccResolver   *strategy.CompositeCCResolver
+	handovers    approval.HandoverResolver
 }
 
 // NewNodeService creates a new NodeService.
@@ -30,6 +31,7 @@ func NewNodeService(
 	taskSvc *TaskService,
 	userResolver approval.UserInfoResolver,
 	ccResolver *strategy.CompositeCCResolver,
+	handovers approval.HandoverResolver,
 ) *NodeService {
 	return &NodeService{
 		engine:       engine,
@@ -37,6 +39,7 @@ func NewNodeService(
 		taskSvc:      taskSvc,
 		userResolver: userResolver,
 		ccResolver:   ccResolver,
+		handovers:    handovers,
 	}
 }
 
@@ -181,7 +184,10 @@ func (s *NodeService) TriggerNodeCC(ctx context.Context, db orm.DB, instance *ap
 		return nil
 	}
 
-	ccUserInfos := shared.ResolveUserInfoMapSilent(ctx, s.userResolver, resolved)
+	resolved, ccUserInfos, err := engine.NewActorResolution(instance, node, s.handovers).CCRecipients(ctx, resolved, s.userResolver)
+	if err != nil {
+		return err
+	}
 
 	// Completion-timing CC belongs to the traversal being concluded; the
 	// visit is still open here (HandleNodeCompletion concludes it after).
@@ -283,4 +289,41 @@ func (s *NodeService) AdvanceCCNodeIfAllRead(ctx context.Context, db orm.DB, ins
 	}
 
 	return nil
+}
+
+// RemoveTask retires one seat and reconciles its queue and pass rule in the
+// same visit. When a handover merges seats, it records the new attribution
+// after retiring the row, before queue evaluation or host lifecycle hooks.
+func (s *NodeService) RemoveTask(ctx context.Context, db orm.DB, instance *approval.Instance, node *approval.FlowNode, task *approval.Task, replacement *approval.ResolvedAssignee) error {
+	removed := task.Assignee()
+	if err := s.taskSvc.FinishTask(ctx, db, task, approval.TaskRemoved); err != nil {
+		return err
+	}
+
+	if replacement != nil {
+		if err := ReplaceTaskActor(ctx, db, task, *replacement); err != nil {
+			return err
+		}
+	}
+
+	if err := behavior.EmitEvents(ctx, s.bus, db, approval.NewAssigneesRemovedEvent(instance, task, node, []approval.UserInfo{removed})); err != nil {
+		return err
+	}
+
+	events, err := s.taskSvc.ActivateDependentTasks(ctx, db, instance, node, task)
+	if err != nil {
+		return err
+	}
+
+	decisions, activations := SplitQueueAdvanceDecisions(events)
+	if err := behavior.EmitEvents(ctx, s.bus, db, decisions...); err != nil {
+		return err
+	}
+
+	completed, err := s.HandleNodeCompletion(ctx, db, instance, node)
+	if err != nil {
+		return err
+	}
+
+	return behavior.EmitEvents(ctx, s.bus, db, SuppressSupersededActivations(activations, completed)...)
 }

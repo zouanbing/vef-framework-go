@@ -5,6 +5,7 @@ import (
 	"go.uber.org/fx"
 
 	iapproval "github.com/coldsmirk/vef-framework-go/internal/approval"
+	iformapi "github.com/coldsmirk/vef-framework-go/internal/formapi"
 	iintegration "github.com/coldsmirk/vef-framework-go/internal/integration"
 	"github.com/coldsmirk/vef-framework-go/mcp"
 	"github.com/coldsmirk/vef-framework-go/middleware"
@@ -29,6 +30,13 @@ var ApprovalModule = iapproval.Module
 // code. Absent from the default boot sequence so applications that do not
 // integrate pay nothing.
 var IntegrationModule = iintegration.Module
+
+// FormAPIModule enables the optional form API catalog: the sys_form_api table
+// storing deployment selections and the sys/form_api RPC resource that derives
+// parameters and record fields live from the API descriptor catalog for form
+// designers. Absent from the default boot sequence so applications that do not
+// expose a managed form API catalog pay nothing.
+var FormAPIModule = iformapi.Module
 
 var (
 	Provide    = fx.Provide
@@ -414,31 +422,6 @@ func ProvideEventErrorSink(constructor any, paramTags ...string) fx.Option {
 	)
 }
 
-// SupplyBusinessRefProvider replaces the default no-op
-// approval.BusinessRefProvider with a host implementation that resolves or
-// allocates the business row during start_instance, inside the same
-// transaction. Register one when the business record must come into
-// existence together with the instance; callers that already know the
-// reference can simply pass businessRef in the start parameters instead.
-//
-// The engine-owned write-back of approval outcomes is not affected by this
-// hook and cannot be replaced — hosts extend around it with
-// ProvideApprovalLifecycleHook or event subscriptions.
-//
-// constructor is an fx-style factory that returns approval.BusinessRefProvider
-// (or a type implementing it). It may declare any dependencies already
-// registered in the fx graph.
-//
-// Example:
-//
-//	fx.New(
-//	    vef.Module,
-//	    vef.SupplyBusinessRefProvider(newOrderRefProvider),
-//	)
-func SupplyBusinessRefProvider(constructor any) fx.Option {
-	return fx.Decorate(constructor)
-}
-
 // SupplyBusinessRefResolver replaces the default approval.BusinessRefResolver.
 // The default handles a bare single-column key and a composite key encoded as
 // a JSON object. Register a replacement when Instance.BusinessRef uses another
@@ -456,6 +439,11 @@ func SupplyBusinessRefProvider(constructor any) fx.Option {
 //	)
 func SupplyBusinessRefResolver(constructor any) fx.Option {
 	return fx.Decorate(constructor)
+}
+
+// ProvideApprovalBusinessHandler registers a handler for one business kind.
+func ProvideApprovalBusinessHandler(constructor any, paramTags ...string) fx.Option {
+	return fx.Provide(fx.Annotate(constructor, fx.ParamTags(paramTags...), fx.ResultTags(`group:"vef:approval:business_handlers"`)))
 }
 
 // ProvideApprovalLifecycleHook registers a synchronous
@@ -621,6 +609,16 @@ func ProvideApprovalGlobalsResolver(constructor any, paramTags ...string) fx.Opt
 	)
 }
 
+// ProvideApprovalHandoverResolver replaces the default resolver with the host's approval.HandoverResolver.
+func ProvideApprovalHandoverResolver(constructor any, paramTags ...string) fx.Option {
+	return fx.Decorate(fx.Annotate(constructor, fx.ParamTags(paramTags...)))
+}
+
+// ProvideCalendarDayLoader replaces the built-in data source. The constructor returns calendar.DayLoader.
+func ProvideCalendarDayLoader(constructor any, paramTags ...string) fx.Option {
+	return fx.Decorate(fx.Annotate(constructor, fx.ParamTags(paramTags...)))
+}
+
 // SupplyURLKeyMapper replaces the framework-provided default
 // storage.URLKeyMapper (storage.ProxyURLKeyMapper) with a
 // business-specific implementation. The default mapper strips and
@@ -768,6 +766,47 @@ func ProvideIntegrationInboundHandler(constructor any, paramTags ...string) fx.O
 			constructor,
 			fx.ParamTags(paramTags...),
 			fx.ResultTags(`group:"vef:integration:inbound_handlers"`),
+		),
+	)
+}
+
+// ProvideIntegrationCodeMapLoader replaces the framework's default
+// integration.CodeMapLoader (backed by itg_code_map) with a host implementation
+// when the application keeps its own translation tables (requires
+// IntegrationModule). The lookup engine — normalization, alias matching,
+// unmapped policies, per-execution memo, and content-hash index cache — stays
+// in the framework; only the source of code maps is replaced.
+//
+//	vef.ProvideIntegrationCodeMapLoader(func(db orm.DB) integration.CodeMapLoader {
+//	    return newMyCodeMapLoader(db)
+//	})
+//
+// constructor is an fx-style factory that returns integration.CodeMapLoader.
+func ProvideIntegrationCodeMapLoader(constructor any, paramTags ...string) fx.Option {
+	return fx.Decorate(fx.Annotate(constructor, fx.ParamTags(paramTags...)))
+}
+
+// ProvideIntegrationScriptLib registers a host-provided script library for
+// integration adapter runtimes (requires IntegrationModule). Registered
+// libraries install into outbound (including outbound envelope scripts),
+// inbound, dry-run, and replay runtimes after the framework's own libraries —
+// never into the zero-IO outbound/inbound script auth runtimes.
+//
+// Each library's Name must be a valid JavaScript identifier, unique among host
+// libraries, and must not collide with any adapter runtime binding or engine
+// baseline global; violations fail start-up.
+//
+//	vef.ProvideIntegrationScriptLib(func(db orm.DB) integration.ScriptLib {
+//	    return newDisplayNamesLib(db)
+//	})
+//
+// constructor is an fx-style factory that returns integration.ScriptLib.
+func ProvideIntegrationScriptLib(constructor any, paramTags ...string) fx.Option {
+	return fx.Provide(
+		fx.Annotate(
+			constructor,
+			fx.ParamTags(paramTags...),
+			fx.ResultTags(`group:"vef:integration:script_libs"`),
 		),
 	)
 }

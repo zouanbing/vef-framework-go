@@ -19,6 +19,7 @@ var Module = fx.Module(
 		NewFindMyCCRecordsHandler,
 		NewGetMyPendingCountsHandler,
 		NewGetMyInstanceDetailHandler,
+		NewGetInstanceProgressHandler,
 		NewFindAvailableFlowsHandler,
 		NewGetStartFormHandler,
 		NewFindAdminInstancesHandler,
@@ -29,8 +30,11 @@ var Module = fx.Module(
 		NewFindFlowsHandler,
 		NewFindFlowVersionsHandler,
 		NewFindFlowInitiatorsHandler,
+		NewListBusinessKindsHandler,
 		NewListKindOptionsHandler,
+		NewPlanVoidHandler,
 		NewGetMetricsHandler,
+		NewPreviewFormMigrationHandler,
 	),
 
 	fx.Invoke(registerHandlers),
@@ -46,6 +50,7 @@ func registerHandlers(
 	findMyCCRecords *FindMyCCRecordsHandler,
 	getMyPendingCounts *GetMyPendingCountsHandler,
 	getMyInstanceDetail *GetMyInstanceDetailHandler,
+	getInstanceProgress *GetInstanceProgressHandler,
 	findAvailableFlows *FindAvailableFlowsHandler,
 	getStartForm *GetStartFormHandler,
 	findAdminInstances *FindAdminInstancesHandler,
@@ -56,8 +61,11 @@ func registerHandlers(
 	findFlows *FindFlowsHandler,
 	findFlowVersions *FindFlowVersionsHandler,
 	findFlowInitiators *FindFlowInitiatorsHandler,
+	businessKinds *ListBusinessKindsHandler,
 	listKindOptions *ListKindOptionsHandler,
+	planVoid *PlanVoidHandler,
 	getMetrics *GetMetricsHandler,
+	previewFormMigration *PreviewFormMigrationHandler,
 ) {
 	cqrs.Register(bus, getFlowGraph)
 	cqrs.Register(bus, findMyInitiated)
@@ -66,6 +74,7 @@ func registerHandlers(
 	cqrs.Register(bus, findMyCCRecords)
 	cqrs.Register(bus, getMyPendingCounts)
 	cqrs.Register(bus, getMyInstanceDetail)
+	cqrs.Register(bus, getInstanceProgress)
 	cqrs.Register(bus, findAvailableFlows)
 	cqrs.Register(bus, getStartForm)
 	cqrs.Register(bus, findAdminInstances)
@@ -76,6 +85,9 @@ func registerHandlers(
 	cqrs.Register(bus, findFlows)
 	cqrs.Register(bus, findFlowVersions)
 	cqrs.Register(bus, findFlowInitiators)
+	cqrs.Register(bus, businessKinds)
 	cqrs.Register(bus, listKindOptions)
+	cqrs.Register(bus, planVoid)
 	cqrs.Register(bus, getMetrics)
+	cqrs.Register(bus, previewFormMigration)
 }

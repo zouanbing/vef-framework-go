@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,33 +10,50 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/coldsmirk/go-collections"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/calendar"
 	"github.com/coldsmirk/vef-framework-go/config"
 	"github.com/coldsmirk/vef-framework-go/i18n"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/strategy"
+	"github.com/coldsmirk/vef-framework-go/mold"
 	"github.com/coldsmirk/vef-framework-go/orm"
 	"github.com/coldsmirk/vef-framework-go/result"
 )
 
-// Option configures the framework policy a service enforces. Policy resolved
-// from configuration is applied at module wiring; every option has a default,
-// so a service constructed without any (test fixtures, direct use) behaves as
-// it would under an empty configuration.
+// Option configures the policy and dependencies a service uses. Direct callers
+// receive the default form policy and can supply a calendar for windowed flows.
 type Option func(*options)
 
 type options struct {
+	business         *business.Registry
 	formDataMaxBytes int
+	codeSets         mold.CodeSetLoader
+	calendar         calendar.Calendar
+}
+
+// WithBusinessRegistry enables business task actions for registered kinds.
+func WithBusinessRegistry(registry *business.Registry) Option {
+	return func(o *options) { o.business = registry }
 }
 
 // WithFormDataMaxBytes sets the cap on the JSON-encoded form payload. Values
 // at or below zero keep config.DefaultFormDataMaxBytes.
 func WithFormDataMaxBytes(limit int) Option {
 	return func(o *options) { o.formDataMaxBytes = limit }
+}
+
+// WithCodeSetLoader sets the host's data-dictionary loader, against which a
+// submitted value of a code-set select field is checked. Nil (the default)
+// accepts any value for such a field.
+func WithCodeSetLoader(loader mold.CodeSetLoader) Option {
+	return func(o *options) { o.codeSets = loader }
 }
 
 func resolveOptions(opts []Option) options {
@@ -55,13 +73,19 @@ func resolveOptions(opts []Option) options {
 type ValidationService struct {
 	initiators       *strategy.CompositeInitiatorResolver
 	formDataMaxBytes int
+	codeSets         mold.CodeSetLoader
+	calendar         calendar.Calendar
 }
 
 // NewValidationService creates a new ValidationService.
 func NewValidationService(initiators *strategy.CompositeInitiatorResolver, opts ...Option) *ValidationService {
+	resolved := resolveOptions(opts)
+
 	return &ValidationService{
 		initiators:       initiators,
-		formDataMaxBytes: resolveOptions(opts).formDataMaxBytes,
+		formDataMaxBytes: resolved.formDataMaxBytes,
+		codeSets:         resolved.codeSets,
+		calendar:         resolved.calendar,
 	}
 }
 
@@ -75,14 +99,33 @@ func (*ValidationService) ValidateOpinion(node *approval.FlowNode, opinion strin
 }
 
 // ValidateFormData validates submitted form data against the version's parsed
-// form fields (nil = a flow without a form).
-func (s *ValidationService) ValidateFormData(fields []approval.FormFieldDefinition, formData map[string]any) error {
+// form fields (nil = a flow without a form), a code-set select's value against
+// its dictionary included. permissions are the start node's, which decide what
+// the applicant answers for: a field they may not write is neither required of
+// them nor checked, since they could not correct it, and one marked required
+// must be filled even where the form leaves it optional. Nil — a business
+// flow, whose handler produced the data — holds every field to the form alone.
+func (s *ValidationService) ValidateFormData(
+	ctx context.Context,
+	fields []approval.FormFieldDefinition,
+	permissions map[string]approval.Permission,
+	formData map[string]any,
+) error {
 	// Size guard runs first — applies even to flows without a form so
 	// callers cannot bypass the cap by omitting the field list.
 	if err := validateFormDataSize(formData, s.formDataMaxBytes); err != nil {
 		return err
 	}
 
+	return s.validateFormValues(ctx, fields, permissions, formData)
+}
+
+func (s *ValidationService) validateFormValues(
+	ctx context.Context,
+	fields []approval.FormFieldDefinition,
+	permissions map[string]approval.Permission,
+	formData map[string]any,
+) error {
 	if len(fields) == 0 {
 		return nil
 	}
@@ -102,34 +145,44 @@ func (s *ValidationService) ValidateFormData(fields []approval.FormFieldDefiniti
 		}
 	}
 
-	for _, field := range fields {
-		value, exists := formData[field.Key]
-		if !exists || isEmptyFormValue(value) {
-			if field.IsRequired {
-				return newFormValidationError(i18n.T(shared.ErrMessageFormFieldRequired, map[string]any{"field": fieldLabel(field)}))
-			}
+	answered := make([]approval.FormFieldDefinition, 0, len(fields))
 
+	for _, field := range fields {
+		permission := cmp.Or(permissions[field.Key], approval.PermissionEditable)
+		if !permission.IsWritable() {
 			continue
 		}
 
-		if err := validateFormField(field, value); err != nil {
-			return err
+		value := formData[field.Key]
+		if !isEmptyFormValue(value) {
+			if err := validateFormField(field, value); err != nil {
+				return err
+			}
 		}
+
+		if (field.IsRequired || permission == approval.PermissionRequired) && !meetsRequirement(field, value) {
+			return requirementError(field)
+		}
+
+		answered = append(answered, field)
 	}
 
-	return nil
+	return validateCodeSetValues(ctx, s.codeSets, answered, formData)
 }
 
 // ValidateRequiredPermissionFields ensures every field the node marks
-// PermissionRequired holds a non-empty value by the time the task is
-// approved/handled — the decision-completing actions. Reject, transfer and
-// rollback stay exempt: a rejection must never be blocked by an unfilled
-// field, and transfer/rollback hand the obligation to the next actor.
+// PermissionRequired holds a non-empty value (a checked one for a boolean) by
+// the time the task is approved/handled — the decision-completing actions.
+// Reject, transfer and rollback stay exempt: a rejection must never be blocked
+// by an unfilled field, and transfer/rollback hand the obligation to the next
+// actor.
 //
 // It checks the instance's merged form data, so a value filled by an earlier
 // participant satisfies the requirement — the semantic is "filled by the time
 // this node passes", not "resubmitted at this node". Permission keys with no
 // matching schema field are ignored; deploy validation owns that pairing.
+// Fields only one device presents are exempt, as at submission: an approver on
+// the other device has no way to fill them.
 func (*ValidationService) ValidateRequiredPermissionFields(fields []approval.FormFieldDefinition, permissions map[string]approval.Permission, formData map[string]any) error {
 	if len(permissions) == 0 {
 		return nil
@@ -140,8 +193,8 @@ func (*ValidationService) ValidateRequiredPermissionFields(fields []approval.For
 			continue
 		}
 
-		if value, exists := formData[field.Key]; !exists || isEmptyFormValue(value) {
-			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldRequired, map[string]any{"field": fieldLabel(field)}))
+		if !meetsRequirement(field, formData[field.Key]) {
+			return requirementError(field)
 		}
 	}
 
@@ -297,13 +350,22 @@ func requireConcludedVisit(ctx context.Context, db orm.DB, instanceID, nodeID st
 
 func validateFormField(field approval.FormFieldDefinition, value any) error {
 	switch field.Kind {
-	case approval.FieldInput, approval.FieldTextarea, approval.FieldDate:
+	case approval.FieldInput, approval.FieldTextarea:
 		text, ok := value.(string)
 		if !ok {
 			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeString, map[string]any{"field": fieldLabel(field)}))
 		}
 
 		return validateStringRule(field, text)
+
+	case approval.FieldDate:
+		return validateDateField(field, value)
+
+	case approval.FieldDatetime:
+		return validateDatetimeField(field, value)
+
+	case approval.FieldDateRange:
+		return validateDateRangeField(field, value)
 
 	case approval.FieldUpload:
 		return validateUploadField(field, value)
@@ -322,6 +384,13 @@ func validateFormField(field approval.FormFieldDefinition, value any) error {
 	case approval.FieldSelect:
 		return validateSelectField(field, value)
 
+	case approval.FieldBoolean:
+		if _, ok := value.(bool); !ok {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeBoolean, map[string]any{"field": fieldLabel(field)}))
+		}
+
+		return nil
+
 	default:
 		return nil
 	}
@@ -329,15 +398,40 @@ func validateFormField(field approval.FormFieldDefinition, value any) error {
 
 // validateTableField checks a detail-table value: a list of row objects,
 // each row validated column by column with the same rules scalar fields
-// use. For the table itself, Validation.MinLength / MaxLength bound the
-// row count; "required = at least one row" is enforced by the caller's
-// shared empty-value check (an empty list is an empty value).
+// use. For a dynamic table (FixedRows == nil), Validation.MinLength / MaxLength
+// bound the row count. For a fixed-row table (FixedRows != nil):
+//   - Single mode validates each row's item cell under FixedRows.ItemKey
+//     (exact count/order/value/label for static items; valid shape and unique
+//     values for codeSet/remote).
+//   - Grouped mode validates each row's group cell under FixedRows.Grouped.Key
+//     against the declared groups (contiguous segments in declared order, each
+//     group at most once; static groups must appear with exact item match;
+//     codeSet/remote groups may be absent; item values unique within each group).
+//
+// CodeSet dictionary membership is checked afterward in validateCodeSetValues.
+// "Required = at least one row" is enforced by the caller's shared empty-value
+// check.
 func validateTableField(field approval.FormFieldDefinition, value any) error {
 	rows, ok := value.([]any)
 	if !ok {
 		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeRowList, map[string]any{"field": fieldLabel(field)}))
 	}
 
+	allowedKeys := allowedTableRowKeys(field)
+
+	// Deploy validation guarantees a fixed-row table sets exactly one of
+	// Single and Grouped.
+	switch {
+	case field.FixedRows == nil:
+		return validateDynamicTableRows(field, rows, allowedKeys)
+	case field.FixedRows.Grouped != nil:
+		return validateGroupedFixedTableRows(field, rows, allowedKeys)
+	default:
+		return validateSingleFixedTableRows(field, rows, allowedKeys)
+	}
+}
+
+func validateDynamicTableRows(field approval.FormFieldDefinition, rows []any, allowedKeys collections.Set[string]) error {
 	if field.Validation != nil {
 		if field.Validation.MinLength != nil && len(rows) < *field.Validation.MinLength {
 			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMinRows, map[string]any{
@@ -352,6 +446,10 @@ func validateTableField(field approval.FormFieldDefinition, value any) error {
 		}
 	}
 
+	return validateTableRows(field, rows, allowedKeys)
+}
+
+func validateTableRows(field approval.FormFieldDefinition, rows []any, allowedKeys collections.Set[string]) error {
 	for i, raw := range rows {
 		row, ok := raw.(map[string]any)
 		if !ok {
@@ -360,7 +458,7 @@ func validateTableField(field approval.FormFieldDefinition, value any) error {
 			}))
 		}
 
-		if err := validateTableRow(field, row, i+1); err != nil {
+		if err := validateTableRow(field, row, i+1, allowedKeys); err != nil {
 			return err
 		}
 	}
@@ -368,18 +466,285 @@ func validateTableField(field approval.FormFieldDefinition, value any) error {
 	return nil
 }
 
-// validateTableRow applies each column definition to one row, mirroring the
-// top-level required/empty handling before delegating to the scalar checks.
-// Rows are closed like the top-level form: a key with no matching column is
-// rejected instead of silently accumulating in the stored form data.
-func validateTableRow(field approval.FormFieldDefinition, row map[string]any, rowNumber int) error {
-	columnKeys := collections.NewHashSetWithCapacity[string](len(field.Columns))
-	for _, column := range field.Columns {
-		columnKeys.Add(column.Key)
+func validateSingleFixedTableRows(field approval.FormFieldDefinition, rows []any, allowedKeys collections.Set[string]) error {
+	single := *field.FixedRows.Single
+	if len(single.Items) > 0 && len(rows) != len(single.Items) {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldFixedRowsMismatch, map[string]any{"field": fieldLabel(field)}))
 	}
 
+	var seenItemValues collections.Set[string]
+	if len(single.Items) == 0 {
+		seenItemValues = collections.NewHashSetWithCapacity[string](len(rows))
+	}
+
+	for i, raw := range rows {
+		rowNumber := i + 1
+
+		row, ok := raw.(map[string]any)
+		if !ok {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeRowObject, map[string]any{
+				"field": fieldLabel(field), "row": rowNumber,
+			}))
+		}
+
+		if err := validateFixedRowItemCell(field, single, row, rowNumber, i, seenItemValues); err != nil {
+			return err
+		}
+
+		if err := validateTableRow(field, row, rowNumber, allowedKeys); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateGroupedFixedTableRows(field approval.FormFieldDefinition, rows []any, allowedKeys collections.Set[string]) error {
+	grouping := field.FixedRows.Grouped
+
+	groupIndexByValue := make(map[string]int, len(grouping.Groups))
+	for i, group := range grouping.Groups {
+		groupIndexByValue[group.Value] = i
+	}
+
+	lastGroupIdx := -1
+	groupRowCount := 0
+
+	var seenItemValues collections.Set[string]
+
+	for i, raw := range rows {
+		rowNumber := i + 1
+
+		row, ok := raw.(map[string]any)
+		if !ok {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeRowObject, map[string]any{
+				"field": fieldLabel(field), "row": rowNumber,
+			}))
+		}
+
+		groupValue, groupLabel, ok := extractFixedRowGroup(row, grouping.Key)
+		if !ok {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
+				"field": fieldLabel(field), "row": rowNumber,
+				"message": i18n.T(shared.ErrMessageFormFieldInvalidRowGroup),
+			}))
+		}
+
+		groupIdx, exists := groupIndexByValue[groupValue]
+		if !exists || groupLabel != grouping.Groups[groupIdx].Label {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
+				"field": fieldLabel(field), "row": rowNumber,
+				"message": i18n.T(shared.ErrMessageFormFieldFixedRowGroupMismatch),
+			}))
+		}
+
+		if groupIdx < lastGroupIdx {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
+				"field": fieldLabel(field), "row": rowNumber,
+				"message": i18n.T(shared.ErrMessageFormFieldFixedRowGroupOrder),
+			}))
+		}
+
+		if groupIdx > lastGroupIdx {
+			if err := finishFixedRowGroup(field, grouping.Groups, lastGroupIdx, groupRowCount); err != nil {
+				return err
+			}
+
+			if err := ensureNoSkippedStaticGroups(field, grouping.Groups, lastGroupIdx+1, groupIdx); err != nil {
+				return err
+			}
+
+			lastGroupIdx = groupIdx
+			groupRowCount = 0
+
+			if len(grouping.Groups[groupIdx].Items) == 0 {
+				seenItemValues = collections.NewHashSet[string]()
+			} else {
+				seenItemValues = nil
+			}
+		}
+
+		if err := validateFixedRowItemCell(field, grouping.Groups[groupIdx].FixedRowItems, row, rowNumber, groupRowCount, seenItemValues); err != nil {
+			return err
+		}
+
+		groupRowCount++
+
+		if err := validateTableRow(field, row, rowNumber, allowedKeys); err != nil {
+			return err
+		}
+	}
+
+	if err := finishFixedRowGroup(field, grouping.Groups, lastGroupIdx, groupRowCount); err != nil {
+		return err
+	}
+
+	return ensureNoSkippedStaticGroups(field, grouping.Groups, lastGroupIdx+1, len(grouping.Groups))
+}
+
+func finishFixedRowGroup(field approval.FormFieldDefinition, groups []approval.FixedRowGroup, groupIdx, rowCount int) error {
+	if groupIdx < 0 {
+		return nil
+	}
+
+	if len(groups[groupIdx].Items) > 0 && rowCount != len(groups[groupIdx].Items) {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldFixedRowsMismatch, map[string]any{"field": fieldLabel(field)}))
+	}
+
+	return nil
+}
+
+func ensureNoSkippedStaticGroups(field approval.FormFieldDefinition, groups []approval.FixedRowGroup, from, to int) error {
+	for i := from; i < to; i++ {
+		if len(groups[i].Items) > 0 {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldFixedRowsMismatch, map[string]any{"field": fieldLabel(field)}))
+		}
+	}
+
+	return nil
+}
+
+func validateFixedRowItemCell(
+	field approval.FormFieldDefinition,
+	items approval.FixedRowItems,
+	row map[string]any,
+	rowNumber, itemIndex int,
+	seenValues collections.Set[string],
+) error {
+	fixed := field.FixedRows
+	itemName := fixedRowsItemTitle(fixed)
+
+	itemValue, itemLabel, ok := extractFixedRowItem(row, fixed.ItemKey)
+	if !ok {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
+			"field": fieldLabel(field), "row": rowNumber,
+			"message": i18n.T(shared.ErrMessageFormFieldInvalidRowItem, map[string]any{"field": itemName}),
+		}))
+	}
+
+	if len(items.Items) > 0 {
+		if itemIndex >= len(items.Items) {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldFixedRowsMismatch, map[string]any{"field": fieldLabel(field)}))
+		}
+
+		expected := items.Items[itemIndex]
+		expectedValue, expectedOk := shared.FormatFixedRowItemValue(expected.Value)
+
+		if !expectedOk || itemValue != expectedValue || itemLabel != expected.Label {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
+				"field": fieldLabel(field), "row": rowNumber,
+				"message": i18n.T(shared.ErrMessageFormFieldFixedRowItemMismatch, map[string]any{"field": itemName}),
+			}))
+		}
+
+		return nil
+	}
+
+	if !seenValues.Add(itemValue) {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
+			"field": fieldLabel(field), "row": rowNumber,
+			"message": i18n.T(shared.ErrMessageFormFieldDuplicateRowItem, map[string]any{"field": itemName}),
+		}))
+	}
+
+	return nil
+}
+
+func fixedRowsItemTitle(fixed *approval.TableFixedRows) string {
+	if strings.TrimSpace(fixed.ItemTitle) != "" {
+		return fixed.ItemTitle
+	}
+
+	return fixed.ItemKey
+}
+
+func extractFixedRowRawCell(row map[string]any, key string) (rawVal any, label string, ok bool) {
+	rawCell, exists := row[key]
+	if !exists {
+		return nil, "", false
+	}
+
+	cellMap, isMap := rawCell.(map[string]any)
+	if !isMap {
+		return nil, "", false
+	}
+
+	rawVal, hasVal := cellMap["value"]
+	rawLabel, hasLabel := cellMap["label"]
+
+	if !hasVal || !hasLabel {
+		return nil, "", false
+	}
+
+	labelStr, labelOk := rawLabel.(string)
+	if !labelOk {
+		return nil, "", false
+	}
+
+	return rawVal, labelStr, true
+}
+
+func extractFixedRowItem(row map[string]any, itemKey string) (value, label string, ok bool) {
+	rawVal, label, ok := extractFixedRowRawCell(row, itemKey)
+	if !ok {
+		return "", "", false
+	}
+
+	formattedVal, valOk := shared.FormatFixedRowItemValue(rawVal)
+	if !valOk {
+		return "", "", false
+	}
+
+	return formattedVal, label, true
+}
+
+func extractFixedRowGroup(row map[string]any, groupKey string) (value, label string, ok bool) {
+	rawVal, label, ok := extractFixedRowRawCell(row, groupKey)
+	if !ok {
+		return "", "", false
+	}
+
+	valueStr, valOk := rawVal.(string)
+	if !valOk || strings.TrimSpace(valueStr) == "" {
+		return "", "", false
+	}
+
+	return valueStr, label, true
+}
+
+func allowedTableRowKeys(field approval.FormFieldDefinition) collections.Set[string] {
+	extra := 0
+	if field.FixedRows != nil {
+		extra = 1
+		if field.FixedRows.Grouped != nil {
+			extra = 2
+		}
+	}
+
+	allowedKeys := collections.NewHashSetWithCapacity[string](len(field.Columns) + extra)
+	for _, column := range field.Columns {
+		allowedKeys.Add(column.Key)
+	}
+
+	if field.FixedRows != nil {
+		allowedKeys.Add(field.FixedRows.ItemKey)
+
+		if field.FixedRows.Grouped != nil {
+			allowedKeys.Add(field.FixedRows.Grouped.Key)
+		}
+	}
+
+	return allowedKeys
+}
+
+// validateTableRow applies each column definition to one row, mirroring the
+// top-level required/empty handling before delegating to the scalar checks.
+// Rows are closed like the top-level form: a key with no matching column (or
+// FixedRows.ItemKey / FixedRows.Grouped.Key for fixed-row tables) is rejected
+// instead of silently accumulating in the stored form data.
+func validateTableRow(field approval.FormFieldDefinition, row map[string]any, rowNumber int, allowedKeys collections.Set[string]) error {
 	for key := range row {
-		if !columnKeys.Contains(key) {
+		if !allowedKeys.Contains(key) {
 			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
 				"field": fieldLabel(field), "row": rowNumber,
 				"message": i18n.T(shared.ErrMessageFormFieldNotDefined, map[string]any{"field": key}),
@@ -388,21 +753,18 @@ func validateTableRow(field approval.FormFieldDefinition, row map[string]any, ro
 	}
 
 	for _, column := range field.Columns {
-		cell, exists := row[column.Key]
-		if !exists || isEmptyFormValue(cell) {
-			if column.IsRequired {
+		cell := row[column.Key]
+		if !isEmptyFormValue(cell) {
+			if err := validateFormField(column, cell); err != nil {
 				return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
-					"field": fieldLabel(field), "row": rowNumber,
-					"message": i18n.T(shared.ErrMessageFormFieldRequired, map[string]any{"field": fieldLabel(column)}),
+					"field": fieldLabel(field), "row": rowNumber, "message": err.Error(),
 				}))
 			}
-
-			continue
 		}
 
-		if err := validateFormField(column, cell); err != nil {
+		if column.IsRequired && !satisfiesRequirement(column, cell) {
 			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldTableCell, map[string]any{
-				"field": fieldLabel(field), "row": rowNumber, "message": err.Error(),
+				"field": fieldLabel(field), "row": rowNumber, "message": requirementError(column).Error(),
 			}))
 		}
 	}
@@ -475,6 +837,151 @@ func validateNumberRule(field approval.FormFieldDefinition, value float64) error
 	}
 
 	return nil
+}
+
+func validateDateField(field approval.FormFieldDefinition, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeString, map[string]any{"field": fieldLabel(field)}))
+	}
+
+	if !isValidDateString(text, field.Granularity) {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldInvalidDate, map[string]any{
+			"field":  fieldLabel(field),
+			"format": field.Granularity.FormatLabel(),
+		}))
+	}
+
+	return validateStringRule(field, text)
+}
+
+func validateDatetimeField(field approval.FormFieldDefinition, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeString, map[string]any{"field": fieldLabel(field)}))
+	}
+
+	if !isValidDatetimeString(text) {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldInvalidDatetime, map[string]any{
+			"field": fieldLabel(field),
+		}))
+	}
+
+	return validateStringRule(field, text)
+}
+
+func validateDateRangeField(field approval.FormFieldDefinition, value any) error {
+	var start, end string
+
+	switch items := value.(type) {
+	case []string:
+		if len(items) != 2 {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeDateRange, map[string]any{"field": fieldLabel(field)}))
+		}
+
+		start, end = items[0], items[1]
+
+	case []any:
+		if len(items) != 2 {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeDateRange, map[string]any{"field": fieldLabel(field)}))
+		}
+
+		s0, ok0 := items[0].(string)
+		s1, ok1 := items[1].(string)
+
+		if !ok0 || !ok1 {
+			return newFormValidationError(i18n.T(shared.ErrMessageFormFieldInvalidDate, map[string]any{
+				"field":  fieldLabel(field),
+				"format": field.Granularity.FormatLabel(),
+			}))
+		}
+
+		start, end = s0, s1
+
+	default:
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldMustBeDateRange, map[string]any{"field": fieldLabel(field)}))
+	}
+
+	if !isValidDateString(start, field.Granularity) || !isValidDateString(end, field.Granularity) {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldInvalidDate, map[string]any{
+			"field":  fieldLabel(field),
+			"format": field.Granularity.FormatLabel(),
+		}))
+	}
+
+	// All four canonical granularity formats are fixed-width big-endian strings,
+	// so lexicographical order is chronological order.
+	if start > end {
+		return newFormValidationError(i18n.T(shared.ErrMessageFormFieldInvalidDateRange, map[string]any{
+			"field": fieldLabel(field),
+		}))
+	}
+
+	return nil
+}
+
+func isValidDateString(value string, granularity approval.DateGranularity) bool {
+	switch granularity.Effective() {
+	case approval.DateGranularityYear:
+		return len(value) == 4 && isASCIIDigits(value)
+
+	case approval.DateGranularityQuarter:
+		return len(value) == 7 &&
+			isASCIIDigits(value[:4]) &&
+			value[4] == '-' &&
+			value[5] == 'Q' &&
+			value[6] >= '1' && value[6] <= '4'
+
+	case approval.DateGranularityMonth:
+		if len(value) != 7 || !isASCIIDigits(value[:4]) || value[4] != '-' || !isASCIIDigits(value[5:7]) {
+			return false
+		}
+
+		_, err := time.Parse("2006-01", value)
+
+		return err == nil
+
+	case approval.DateGranularityDay:
+		if len(value) != 10 ||
+			!isASCIIDigits(value[:4]) || value[4] != '-' ||
+			!isASCIIDigits(value[5:7]) || value[7] != '-' ||
+			!isASCIIDigits(value[8:10]) {
+			return false
+		}
+
+		_, err := time.Parse(time.DateOnly, value)
+
+		return err == nil
+
+	default:
+		return false
+	}
+}
+
+func isValidDatetimeString(value string) bool {
+	if len(value) != 19 ||
+		!isASCIIDigits(value[:4]) || value[4] != '-' ||
+		!isASCIIDigits(value[5:7]) || value[7] != '-' ||
+		!isASCIIDigits(value[8:10]) || value[10] != ' ' ||
+		!isASCIIDigits(value[11:13]) || value[13] != ':' ||
+		!isASCIIDigits(value[14:16]) || value[16] != ':' ||
+		!isASCIIDigits(value[17:19]) {
+		return false
+	}
+
+	_, err := time.Parse(time.DateTime, value)
+
+	return err == nil
+}
+
+func isASCIIDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+
+	return len(s) > 0
 }
 
 func validateUploadField(field approval.FormFieldDefinition, value any) error {
@@ -574,6 +1081,38 @@ func validationMessage(field approval.FormFieldDefinition, fallback string) stri
 	return fallback
 }
 
+// meetsRequirement reports whether a required field's value may be accepted as
+// it stands. A field only one device presents always may: the submission does
+// not say which device it came from, and holding the other one to the field
+// would refuse it for good. That device's form enforces the requirement.
+func meetsRequirement(field approval.FormFieldDefinition, value any) bool {
+	return field.Device != "" || satisfiesRequirement(field, value)
+}
+
+// satisfiesRequirement reports whether a required field's value meets the
+// requirement. A boolean must be true: false is an answer rather than an empty
+// value, so the only requirement worth stating on one is "checked" — the
+// confirmation checkbox. Every other kind must hold a non-empty value.
+func satisfiesRequirement(field approval.FormFieldDefinition, value any) bool {
+	if field.Kind == approval.FieldBoolean {
+		checked, _ := value.(bool)
+
+		return checked
+	}
+
+	return !isEmptyFormValue(value)
+}
+
+// requirementError is the error a value failing satisfiesRequirement raises.
+func requirementError(field approval.FormFieldDefinition) error {
+	message := shared.ErrMessageFormFieldRequired
+	if field.Kind == approval.FieldBoolean {
+		message = shared.ErrMessageFormFieldMustBeChecked
+	}
+
+	return newFormValidationError(i18n.T(message, map[string]any{"field": fieldLabel(field)}))
+}
+
 func isEmptyFormValue(value any) bool {
 	switch typed := value.(type) {
 	case nil:
@@ -608,7 +1147,7 @@ func encodedFormDataSize(formData map[string]any) (int, error) {
 // validateFormDataSize enforces the resolved form-data cap on the JSON-encoded
 // payload. It guards ValidateFormData (start / resubmit), where the applicant
 // owns the whole payload, so the absolute cap applies. Task actions instead
-// enforce the cap on the growth they introduce (see PrepareOperation) so a
+// enforce the cap on the growth they introduce (see PrepareDecision) so a
 // pre-existing oversize instance is not wedged.
 func validateFormDataSize(formData map[string]any, maxBytes int) error {
 	size, err := encodedFormDataSize(formData)
@@ -660,14 +1199,14 @@ func validateEditableFormData(fields []approval.FormFieldDefinition, formData ma
 }
 
 // MergeFormData filters editable form data and merges it into the instance.
-func MergeFormData(instance *approval.Instance, formData map[string]any, permissions map[string]approval.Permission) {
+func MergeFormData(instance *approval.Instance, formData map[string]any, permissions map[string]approval.Permission) bool {
 	if len(formData) == 0 {
-		return
+		return false
 	}
 
 	editableData := FilterEditableFormData(formData, permissions)
 	if len(editableData) == 0 {
-		return
+		return false
 	}
 
 	if instance.FormData == nil {
@@ -675,6 +1214,8 @@ func MergeFormData(instance *approval.Instance, formData map[string]any, permiss
 	}
 
 	maps.Copy(instance.FormData, editableData)
+
+	return true
 }
 
 // FilterEditableFormData filters form data to only include fields that are editable or required
@@ -687,12 +1228,7 @@ func FilterEditableFormData(formData map[string]any, permissions map[string]appr
 	filtered := make(map[string]any, len(formData))
 
 	for k, v := range formData {
-		perm, hasPerm := permissions[k]
-		if !hasPerm {
-			continue
-		}
-
-		if perm == approval.PermissionEditable || perm == approval.PermissionRequired {
+		if permissions[k].IsWritable() {
 			filtered[k] = v
 		}
 	}
@@ -700,39 +1236,100 @@ func FilterEditableFormData(formData map[string]any, permissions map[string]appr
 	return filtered
 }
 
-// CheckInitiationPermission reports whether the applicant may start the flow.
-// Rules are evaluated in stored order and the first match admits; an empty
-// rule set admits nobody, which is the fail-closed half of the invariant that
-// makes "no rules" mean "open to everyone" only via Flow.IsAllInitiationAllowed
-// (validateInitiatorRules enforces the other half at save time).
-//
-// Each rule is dispatched to the resolver registered for its kind, so a host
-// initiator kind is checked here exactly like a built-in one.
+// CheckInitiationPermission reports whether the applicant may start the flow
+// in tenantID, the tenant the instance would run in. It is InitiableFlowIDs
+// for one flow, so a start and the available-flow list can never disagree.
 func (s *ValidationService) CheckInitiationPermission(
 	ctx context.Context,
 	db orm.DB,
 	flow *approval.Flow,
+	tenantID string,
 	applicant approval.UserInfo,
 ) (bool, error) {
-	var initiators []approval.FlowInitiator
-
-	if err := db.NewSelect().
-		Model(&initiators).
-		Select("kind", "ids").
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("flow_id", flow.ID)
-		}).
-		Scan(ctx); err != nil {
-		return false, fmt.Errorf("query flow initiators: %w", err)
+	ids, err := s.InitiableFlowIDs(ctx, db, []approval.Flow{*flow}, tenantID, applicant)
+	if err != nil {
+		return false, err
 	}
 
-	if len(initiators) == 0 {
-		return false, nil
+	return len(ids) > 0, nil
+}
+
+// InitiableFlowIDs returns, in the given order, the IDs of the flows the
+// applicant may start in tenantID. A flow open to everyone
+// (Flow.IsAllInitiationAllowed) admits anyone. Any other flow admits when one
+// of its initiator rules does: rules are evaluated in stored order and the
+// first match admits, and an empty rule set admits nobody, which is the
+// fail-closed half of the invariant that makes "no rules" mean "open to
+// everyone" only via IsAllInitiationAllowed (validateInitiatorRules enforces
+// the other half at save time).
+//
+// Each rule is dispatched to the resolver registered for its kind, so a host
+// initiator kind is checked here exactly like a built-in one, and every rule
+// sees tenantID — for a shared flow the tenant it is started in, not the
+// flow's own. The rules of all restricted flows load in one query, and a role
+// membership is asked about once however many flows name the role.
+func (s *ValidationService) InitiableFlowIDs(
+	ctx context.Context,
+	db orm.DB,
+	flows []approval.Flow,
+	tenantID string,
+	applicant approval.UserInfo,
+) ([]string, error) {
+	restrictedIDs := make([]string, 0, len(flows))
+	for _, flow := range flows {
+		if !flow.IsAllInitiationAllowed {
+			restrictedIDs = append(restrictedIDs, flow.ID)
+		}
 	}
 
-	return s.initiators.PermitsAny(ctx, initiators, &approval.InitiatorResolveContext{
-		FlowID:    flow.ID,
-		TenantID:  flow.TenantID,
-		Applicant: applicant,
-	})
+	rulesByFlow := make(map[string][]approval.FlowInitiator, len(restrictedIDs))
+
+	if len(restrictedIDs) > 0 {
+		var initiators []approval.FlowInitiator
+
+		if err := db.NewSelect().
+			Model(&initiators).
+			Select("flow_id", "kind", "ids").
+			Where(func(cb orm.ConditionBuilder) {
+				cb.In("flow_id", restrictedIDs)
+			}).
+			Scan(ctx); err != nil {
+			return nil, fmt.Errorf("query flow initiators: %w", err)
+		}
+
+		for _, initiator := range initiators {
+			rulesByFlow[initiator.FlowID] = append(rulesByFlow[initiator.FlowID], initiator)
+		}
+	}
+
+	ctx = shared.WithRoleMembershipMemo(ctx)
+	permitted := make([]string, 0, len(flows))
+
+	for _, flow := range flows {
+		if flow.IsAllInitiationAllowed {
+			permitted = append(permitted, flow.ID)
+
+			continue
+		}
+
+		rules := rulesByFlow[flow.ID]
+		if len(rules) == 0 {
+			continue
+		}
+
+		admitted, err := s.initiators.PermitsAny(ctx, rules, &approval.InitiatorResolveContext{
+			FlowID:    flow.ID,
+			TenantID:  tenantID,
+			Applicant: applicant,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		if admitted {
+			permitted = append(permitted, flow.ID)
+		}
+	}
+
+	return permitted, nil
 }

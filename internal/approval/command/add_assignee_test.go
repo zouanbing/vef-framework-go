@@ -10,8 +10,10 @@ import (
 
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/contextx"
+	"github.com/coldsmirk/vef-framework-go/i18n"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/command"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/internal/eventtest"
 	"github.com/coldsmirk/vef-framework-go/internal/testx"
@@ -42,7 +44,7 @@ type AddAssigneeTestSuite struct {
 
 func (s *AddAssigneeTestSuite) SetupSuite() {
 	s.bus = eventtest.NewFakeBus()
-	s.handler = wrapWithBus(s.bus, command.NewAddAssigneeHandler(s.db, service.NewTaskService(), nil))
+	s.handler = wrapWithBus(s.bus, command.NewAddAssigneeHandler(s.db, service.NewTaskService(), explicitHandoverResolver{}, explicitHandoverResolver{}))
 	s.fixture = setupMinimalFixture(s.T(), s.ctx, s.db, "add-assignee")
 
 	node := &approval.FlowNode{
@@ -799,7 +801,7 @@ func (s *AddAssigneeTestSuite) TestAddAssigneeShouldBeConcurrencySafe() {
 	s.Assert().Len(activeTasks, 1, "Concurrent add-assignee should create only one active task for the same assignee")
 }
 
-func (s *AddAssigneeTestSuite) TestAddAssigneeAndPrepareOperationShouldAvoidDeadlock() {
+func (s *AddAssigneeTestSuite) TestAddAssigneeAndPrepareDecisionShouldAvoidDeadlock() {
 	_, task := s.setupData("operator-lock-order")
 	taskSvc := service.NewTaskService()
 
@@ -850,7 +852,7 @@ func (s *AddAssigneeTestSuite) TestAddAssigneeAndPrepareOperationShouldAvoidDead
 	go func() {
 		prepareDone <- s.db.RunInTx(s.ctx, func(ctx context.Context, tx orm.DB) error {
 			txCtx := contextx.SetDB(ctx, tx)
-			_, err := taskSvc.PrepareOperation(txCtx, tx, task.ID, approval.UserInfo{ID: "operator-lock-order"}, approval.SystemCaller, nil)
+			_, err := taskSvc.PrepareDecision(txCtx, tx, task.ID, approval.SystemCaller, &approval.TaskActionContext{Action: approval.ActionReject, Operator: approval.UserInfo{ID: "operator-lock-order"}, FormData: nil}, service.NewValidationService(nil), nil)
 
 			return err
 		})
@@ -876,9 +878,9 @@ func (s *AddAssigneeTestSuite) TestAddAssigneeAndPrepareOperationShouldAvoidDead
 
 	select {
 	case err := <-prepareDone:
-		s.Require().NoError(err, "PrepareOperation should complete without deadlock")
+		s.Require().NoError(err, "PrepareDecision should complete without deadlock")
 	case <-time.After(5 * time.Second):
-		s.FailNow("PrepareOperation should not block indefinitely")
+		s.FailNow("PrepareDecision should not block indefinitely")
 	}
 }
 
@@ -911,4 +913,40 @@ func (s *AddAssigneeTestSuite) TestAddAssigneeSkipsDecidedUserInOpenVisit() {
 	queue := s.loadQueue(inst.ID)
 	s.Assert().Len(queue, 2,
 		"No task may be inserted for a user who already decided in the open visit — pass rules count per task")
+}
+
+type explicitHandoverResolver struct{}
+
+func (explicitHandoverResolver) ResolveUsers(context.Context, []string) (map[string]approval.UserInfo, error) {
+	return map[string]approval.UserInfo{"moved": {ID: "moved", Name: "Robin"}}, nil
+}
+
+func (explicitHandoverResolver) ResolveHandovers(context.Context, *approval.HandoverContext, []string) (map[string]approval.Handover, error) {
+	return map[string]approval.Handover{"moved": {Successor: &approval.UserInfo{ID: "next", Name: "Morgan"}}, "departed": {}, "cycle": {Successor: &approval.UserInfo{ID: "cycle"}}}, nil
+}
+
+func (s *AddAssigneeTestSuite) TestExplicitHandoverTarget() {
+	_, task := s.setupData("operator")
+	for _, target := range []string{"moved", "departed", "cycle"} {
+		s.Run(target, func() {
+			_, err := s.handler.Handle(
+				s.ctx,
+				command.AddAssigneeCmd{
+					TaskID:   task.ID,
+					UserIDs:  []string{"active", target},
+					AddType:  approval.AddAssigneeParallel,
+					Operator: approval.UserInfo{ID: "operator"},
+					Caller:   approval.SystemCaller,
+				},
+			)
+			s.Require().ErrorIs(err, approval.ErrUserHandedOver, "Should refuse explicit picks with 40028")
+
+			params := map[string]any{"user": target}
+			if target == "moved" {
+				params["user"], params["successor"] = "Robin", "Morgan"
+			}
+
+			s.Equal(i18n.T(shared.ErrMessageUserHandedOver, params), err.Error(), "Should name the rejected pick and only a distinct successor")
+		})
+	}
 }

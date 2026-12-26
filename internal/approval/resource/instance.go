@@ -9,6 +9,9 @@ import (
 
 	"github.com/coldsmirk/vef-framework-go/api"
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/command"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/query"
+	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/orm"
 	"github.com/coldsmirk/vef-framework-go/result"
 	"github.com/coldsmirk/vef-framework-go/security"
@@ -83,7 +86,9 @@ func resolveActor(
 type InstanceResource struct {
 	api.Resource
 
-	svc                approval.Service
+	svc approval.Service
+	// bus serves queries only; every write goes through svc.
+	bus                cqrs.Bus
 	departmentResolver approval.PrincipalDepartmentResolver
 	tenantResolver     approval.PrincipalTenantResolver
 	globalsResolver    approval.InstanceGlobalsResolver
@@ -92,18 +97,23 @@ type InstanceResource struct {
 // NewInstanceResource creates a new instance resource.
 func NewInstanceResource(
 	svc approval.Service,
+	bus cqrs.Bus,
 	departmentResolver approval.PrincipalDepartmentResolver,
 	tenantResolver approval.PrincipalTenantResolver,
 	globalsResolver approval.InstanceGlobalsResolver,
 ) api.Resource {
 	return &InstanceResource{
 		svc:                svc,
+		bus:                bus,
 		departmentResolver: departmentResolver,
 		tenantResolver:     tenantResolver,
 		globalsResolver:    globalsResolver,
 		Resource: api.NewRPCResource(
 			"approval/instance",
 			api.WithOperations(
+				// Who may follow an instance depends on the instance, so the
+				// handler decides it and no permission stands in front.
+				api.OperationSpec{Action: "get_progress"},
 				// Submission and the per-task decision are the two highest-value
 				// state changes — keep audit on so framework-level IP/UA/RequestID
 				// land beside the business action_log.
@@ -118,6 +128,8 @@ func NewInstanceResource(
 				api.OperationSpec{Action: "process_task", RequiredPermission: "approval.task.process", EnableAudit: true},
 				api.OperationSpec{Action: "withdraw", RequiredPermission: "approval.instance.withdraw", EnableAudit: true},
 				api.OperationSpec{Action: "resubmit", RequiredPermission: "approval.instance.resubmit", EnableAudit: true},
+				api.OperationSpec{Action: "save_annotation", RequiredPermission: "approval.annotation.write"},
+				api.OperationSpec{Action: "delete_annotation", RequiredPermission: "approval.annotation.write"},
 				api.OperationSpec{Action: "add_cc", RequiredPermission: "approval.instance.cc", EnableAudit: true},
 				// mark_cc_read is a self-service read receipt — low impact, no audit.
 				api.OperationSpec{Action: "mark_cc_read", RequiredPermission: "approval.instance.cc"},
@@ -135,18 +147,46 @@ func NewInstanceResource(
 	}
 }
 
+// GetProgressParams names the instance to follow.
+type GetProgressParams struct {
+	api.P
+
+	InstanceID string `json:"instanceId" validate:"required"`
+}
+
+// GetProgress returns the course of an instance to its participants and to
+// whoever its business kind lets see the record behind it.
+func (r *InstanceResource) GetProgress(ctx fiber.Ctx, principal *security.Principal, params GetProgressParams) error {
+	caller, err := resolveCaller(ctx.Context(), r.tenantResolver, principal)
+	if err != nil {
+		return err
+	}
+
+	progress, err := cqrs.Send[query.GetInstanceProgressQuery, *approval.InstanceProgress](ctx.Context(), r.bus, query.GetInstanceProgressQuery{
+		InstanceID: params.InstanceID,
+		Principal:  principal,
+		Caller:     caller,
+	})
+	if err != nil {
+		return err
+	}
+
+	return result.Ok(progress).Response(ctx)
+}
+
 // StartParams contains the parameters for starting a new instance.
 type StartParams struct {
 	api.P
 
-	TenantID    string         `json:"tenantId" validate:"required"`
-	FlowCode    string         `json:"flowCode" validate:"required"`
-	BusinessRef *string        `json:"businessRef" validate:"omitempty,max=512"`
-	FormData    map[string]any `json:"formData"`
+	FlowCode       string         `json:"flowCode" validate:"required"`
+	BusinessRef    *string        `json:"businessRef" validate:"omitempty,max=512"`
+	FormData       map[string]any `json:"formData"`
+	IdempotencyKey string         `json:"idempotencyKey" validate:"max=128"`
 }
 
-// Start creates a new flow instance.
-func (r *InstanceResource) Start(ctx fiber.Ctx, db orm.DB, principal *security.Principal, params StartParams) error {
+// Start creates a new flow instance in the tenant the caller acts in, from that
+// tenant's own flows or the shared ones.
+func (r *InstanceResource) Start(ctx fiber.Ctx, db orm.DB, principal *security.Principal, params StartParams, raw api.Params) error {
 	actor, err := resolveActor(ctx.Context(), r.departmentResolver, r.tenantResolver, principal)
 	if err != nil {
 		return err
@@ -155,19 +195,33 @@ func (r *InstanceResource) Start(ctx fiber.Ctx, db orm.DB, principal *security.P
 	// Globals participate in condition routing, so they are resolved
 	// server-side from the principal — never accepted from the request body,
 	// where an applicant could forge them to steer the flow.
-	globals, err := r.globalsResolver.Resolve(ctx.Context(), principal, params.FlowCode)
-	if err != nil {
-		return fmt.Errorf("resolve instance globals: %w", err)
+	resolveGlobals := func(ctx context.Context) (map[string]any, error) {
+		globals, err := r.globalsResolver.Resolve(ctx, principal, params.FlowCode)
+		if err != nil {
+			return nil, fmt.Errorf("resolve instance globals: %w", err)
+		}
+
+		return globals, nil
 	}
 
-	instance, err := r.svc.StartInstance(ctx.Context(), db, approval.StartInstanceInput{
-		TenantID:    params.TenantID,
-		FlowCode:    params.FlowCode,
-		Applicant:   actor.Operator,
-		BusinessRef: params.BusinessRef,
-		FormData:    params.FormData,
-		Globals:     globals,
-		Caller:      actor.Caller,
+	var globals map[string]any
+	if params.IdempotencyKey == "" {
+		globals, err = resolveGlobals(ctx.Context())
+		if err != nil {
+			return err
+		}
+	}
+
+	submissionCtx := command.WithRPCSubmission(ctx.Context(), params.IdempotencyKey, raw["formData"], resolveGlobals)
+
+	instance, err := r.svc.StartInstance(submissionCtx, db, approval.StartInstanceInput{
+		IdempotencyKey: params.IdempotencyKey,
+		FlowCode:       params.FlowCode,
+		Applicant:      actor.Operator,
+		BusinessRef:    params.BusinessRef,
+		FormData:       params.FormData,
+		Globals:        globals,
+		Caller:         actor.Caller,
 	})
 	if err != nil {
 		return err
@@ -313,22 +367,25 @@ func (r *InstanceResource) Withdraw(ctx fiber.Ctx, db orm.DB, principal *securit
 type ResubmitParams struct {
 	api.P
 
-	InstanceID string         `json:"instanceId" validate:"required"`
-	FormData   map[string]any `json:"formData"`
+	InstanceID     string         `json:"instanceId" validate:"required"`
+	FormData       map[string]any `json:"formData"`
+	IdempotencyKey string         `json:"idempotencyKey" validate:"max=128"`
 }
 
 // Resubmit resubmits a returned instance.
-func (r *InstanceResource) Resubmit(ctx fiber.Ctx, db orm.DB, principal *security.Principal, params ResubmitParams) error {
+func (r *InstanceResource) Resubmit(ctx fiber.Ctx, db orm.DB, principal *security.Principal, params ResubmitParams, raw api.Params) error {
 	actor, err := resolveActor(ctx.Context(), r.departmentResolver, r.tenantResolver, principal)
 	if err != nil {
 		return err
 	}
 
-	if err := r.svc.ResubmitInstance(ctx.Context(), db, approval.ResubmitInstanceInput{
-		InstanceID: params.InstanceID,
-		Operator:   actor.Operator,
-		FormData:   params.FormData,
-		Caller:     actor.Caller,
+	submissionCtx := command.WithRPCSubmission(ctx.Context(), params.IdempotencyKey, raw["formData"], nil)
+	if err := r.svc.ResubmitInstance(submissionCtx, db, approval.ResubmitInstanceInput{
+		IdempotencyKey: params.IdempotencyKey,
+		InstanceID:     params.InstanceID,
+		Operator:       actor.Operator,
+		FormData:       params.FormData,
+		Caller:         actor.Caller,
 	}); err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ package approval
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/coldsmirk/vef-framework-go/security"
@@ -29,11 +28,6 @@ func IsSuperAdmin(p *security.Principal) bool {
 	return slices.Contains(p.Roles, SuperAdminRole)
 }
 
-// ErrCrossTenantAccess is returned when a non-super-admin caller attempts
-// to act on an entity owned by a different tenant. Resource and command
-// handlers use CallerContext.Authorize to surface it consistently.
-var ErrCrossTenantAccess = errors.New("approval: cross-tenant access denied")
-
 // CallerContext bundles the tenant authority of a single API call. Resource
 // handlers resolve it from the security principal (via
 // PrincipalTenantResolver + IsSuperAdmin) and pass it into commands /
@@ -47,9 +41,10 @@ var ErrCrossTenantAccess = errors.New("approval: cross-tenant access denied")
 // closed posture introduced after the security audit caught fail-open
 // regressions in the default principal resolver.
 type CallerContext struct {
-	// TenantID is the caller's resolved tenant. Empty for super-admin or
-	// for system-internal callers; must be non-empty for every authenticated
-	// API request.
+	// TenantID is the caller's resolved tenant. A super-admin acts across
+	// tenants yet may still belong to one, which is where its writes default
+	// to; system-internal callers carry none. Every other caller must carry a
+	// tenant — an ordinary caller with an empty one is denied everything.
 	TenantID string
 	// IsSuperAdmin grants cross-tenant access regardless of TenantID.
 	IsSuperAdmin bool
@@ -75,14 +70,15 @@ var SystemCaller = CallerContext{IsSystemInternal: true}
 // Authorize reports whether the caller is allowed to act on an entity owned
 // by entityTenantID. Super-admin callers always pass; system-internal
 // callers pass too (no HTTP principal exists, scope is enforced upstream).
-// Every other caller must have a non-empty TenantID that matches the
-// entity tenant exactly — zero-value contexts are rejected.
+// Every other caller must belong to a tenant that matches the entity tenant
+// exactly — zero-value contexts are rejected.
 func (c CallerContext) Authorize(entityTenantID string) error {
 	if c.IsSuperAdmin || c.IsSystemInternal {
 		return nil
 	}
 
-	if c.TenantID == "" || c.TenantID != entityTenantID {
+	tenantID, ok := c.memberTenant()
+	if !ok || tenantID != entityTenantID {
 		return ErrCrossTenantAccess
 	}
 
@@ -97,18 +93,34 @@ func (c CallerContext) Allows(entityTenantID string) bool {
 	return c.Authorize(entityTenantID) == nil
 }
 
+// AllowsParticipant is Allows for a person acting on an entity as one of the
+// people it was routed to — the assignee of a task, a CC recipient — which a
+// flow spanning tenants hands to people of another tenant than the one the
+// instance runs in. Such a person passes whatever tenant they act in; that
+// they are one is for the caller to establish (participant), since only it
+// can read the entity. An ordinary caller still has to carry a tenant, so a
+// zero context stays denied here as everywhere else.
+func (c CallerContext) AllowsParticipant(entityTenantID string, participant bool) bool {
+	if c.Allows(entityTenantID) {
+		return true
+	}
+
+	_, member := c.memberTenant()
+
+	return participant && member
+}
+
 // TenantScopeFilter resolves the tenant filter for a LIST / metrics query,
 // applying the same fail-closed posture as Authorize. A non-nil result scopes
 // the query to that tenant; a nil result means unfiltered cross-tenant access
 // and is only ever returned to super-admin / system-internal callers. An
-// ordinary caller that resolves to an empty tenant fails closed with
+// ordinary caller that resolves to no tenant fails closed with
 // ErrCrossTenantAccess, so a forgotten or empty PrincipalTenantResolver result
 // can never silently widen a list query to every tenant's rows — mirroring
-// Authorize's rejection of a zero-value context. The override is honored only
-// for privileged callers; ordinary callers are always pinned to their own
-// tenant regardless of what the client sent. This is the single source of truth
-// for list queries — the resource layer must never read params.TenantID
-// directly.
+// Authorize's rejection of a zero-value context. The override is honored only for privileged callers; ordinary
+// callers are always pinned to their own tenant regardless of what the client
+// sent. This is the single source of truth for list queries — the resource
+// layer must never read params.TenantID directly.
 func (c CallerContext) TenantScopeFilter(override string) (*string, error) {
 	if c.IsSuperAdmin || c.IsSystemInternal {
 		if override == "" {
@@ -120,30 +132,46 @@ func (c CallerContext) TenantScopeFilter(override string) (*string, error) {
 		return &scoped, nil
 	}
 
-	if c.TenantID == "" {
+	tenantID, ok := c.memberTenant()
+	if !ok {
 		return nil, ErrCrossTenantAccess
 	}
 
-	scoped := c.TenantID
-
-	return &scoped, nil
+	return &tenantID, nil
 }
 
-// ResolveWriteTenant returns the tenant a new or mutated entity must be stamped
-// with. Super-admin / system-internal callers may target any tenant, so the
-// client-supplied value is honored verbatim; every other caller is pinned to
-// their own tenant and fails closed with ErrCrossTenantAccess when they have
-// none — preventing a non-privileged caller from writing into another tenant.
-func (c CallerContext) ResolveWriteTenant(clientTenant string) (string, error) {
+// ResolveWriteTenant returns the tenant a new instance is stamped with. Every
+// caller but a privileged one is pinned to its own tenant whatever it
+// requested, and fails closed with ErrCrossTenantAccess when it has none, so it
+// can never write into another tenant. A super-admin or system-internal caller
+// writes into the requested tenant; naming none, into its own tenant when it
+// has one, else DefaultTenantID. Only Service callers
+// request a tenant: the HTTP resources start in the caller's own.
+func (c CallerContext) ResolveWriteTenant(requested string) (string, error) {
 	if c.IsSuperAdmin || c.IsSystemInternal {
-		return clientTenant, nil
+		if requested != "" {
+			return requested, nil
+		}
+
+		if tenantID, ok := c.memberTenant(); ok {
+			return tenantID, nil
+		}
+
+		return DefaultTenantID, nil
 	}
 
-	if c.TenantID == "" {
+	tenantID, ok := c.memberTenant()
+	if !ok {
 		return "", ErrCrossTenantAccess
 	}
 
-	return c.TenantID, nil
+	return tenantID, nil
+}
+
+// memberTenant returns the tenant an ordinary caller acts within. It reports
+// false when the tenant is unresolved (empty).
+func (c CallerContext) memberTenant() (string, bool) {
+	return c.TenantID, c.TenantID != ""
 }
 
 // PrincipalTenantResolver extracts the caller's tenant ID from a security

@@ -3,6 +3,7 @@ package command
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/contextx"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/behavior"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/binding"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/storage"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
@@ -25,107 +27,186 @@ type DeployFlowCmd struct {
 
 	FlowID         string
 	Description    *string
-	StorageMode    approval.StorageMode
 	FlowDefinition approval.FlowDefinition
 	FormSchema     json.RawMessage
-	Caller         approval.CallerContext
+	// FormMigration is how the version's data derives from the published
+	// version's, for a flow with table storage; see approval.FormMigration.
+	FormMigration storage.MigrationRules
 }
 
 // assigneeProvider is the interface for accessing assignees from typed node data.
 type assigneeProvider interface {
+	// GetAssignees returns this node's assignee definitions.
 	GetAssignees() []approval.AssigneeDefinition
 }
 
 // ccProvider is the interface for accessing CC list from typed node data.
 type ccProvider interface {
+	// GetCCs returns this node's CC definitions.
 	GetCCs() []approval.CCDefinition
 }
 
 // DeployFlowHandler handles the DeployFlowCmd command.
 type DeployFlowHandler struct {
-	db         orm.DB
-	flowDefSvc *service.FlowDefinitionService
-	formParser approval.FormSchemaParser
+	business         *business.Registry
+	db               orm.DB
+	flowDefSvc       *service.FlowDefinitionService
+	formParser       approval.FormSchemaParser
+	projector        *storage.Projector
+	bindingValidator *binding.ConfigValidator
 }
 
-// NewDeployFlowHandler creates a new DeployFlowHandler.
-func NewDeployFlowHandler(db orm.DB, flowDefSvc *service.FlowDefinitionService, formParser approval.FormSchemaParser) *DeployFlowHandler {
-	return &DeployFlowHandler{db: db, flowDefSvc: flowDefSvc, formParser: formParser}
-}
-
-// deriveFormFields runs the injected parser over the host schema and normalizes
-// its failure into a form-design outcome. The built-in parser's faults already
-// carry a result.Error (with approval.ErrCodeInvalidFormDesign), so a plain
-// context wrap keeps that specific message first for the API caller. A host
-// parser may return a bare error with no result.Error; wrap it in the form-design
-// sentinel so it still surfaces as an invalid-form-design outcome, not a raw 500.
-func (h *DeployFlowHandler) deriveFormFields(ctx context.Context, schema json.RawMessage) ([]approval.FormFieldDefinition, error) {
-	fields, err := h.formParser.ParseFormFields(ctx, schema)
-	if err != nil {
-		if _, ok := result.AsErr(err); ok {
-			return nil, fmt.Errorf("parse form schema: %w", err)
-		}
-
-		return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFormDesign, err)
-	}
-
-	return fields, nil
-}
-
-func loadDeployFlow(
-	ctx context.Context,
+// NewDeployFlowHandler creates a new DeployFlowHandler. projector checks the
+// conversion rules of a flow with table storage against the published version;
+// bindingValidator checks a kind's declared binding against the schema.
+func NewDeployFlowHandler(
 	db orm.DB,
-	flowID string,
-	caller approval.CallerContext,
-) (approval.Flow, *approval.BusinessBindingConfig, error) {
+	flowDefSvc *service.FlowDefinitionService,
+	formParser approval.FormSchemaParser,
+	registry *business.Registry,
+	projector *storage.Projector,
+	bindingValidator *binding.ConfigValidator,
+) *DeployFlowHandler {
+	return &DeployFlowHandler{
+		business: registry, db: db, flowDefSvc: flowDefSvc, formParser: formParser,
+		projector: projector, bindingValidator: bindingValidator,
+	}
+}
+
+// loadDeployFlow loads the flow a deploy targets, locking its row for the rest
+// of the transaction so concurrent deploys of one flow number their versions
+// one after the other.
+func loadDeployFlow(ctx context.Context, db orm.DB, flowID string) (approval.Flow, error) {
 	flow := approval.Flow{
 		ID: flowID,
 	}
 
 	if err := db.NewSelect().
 		Model(&flow).
-		Select("current_version", "tenant_id", "code", "name", "binding_mode", "business_binding").
+		Select("code", "name", "instance_title_template", "business_kind").
 		WherePK().
+		ForUpdate().
 		Scan(ctx); err != nil {
 		if result.IsRecordNotFound(err) {
-			return approval.Flow{}, nil, approval.ErrFlowNotFound
+			return approval.Flow{}, approval.ErrFlowNotFound
 		}
 
-		return approval.Flow{}, nil, fmt.Errorf("load flow: %w", err)
+		return approval.Flow{}, fmt.Errorf("load flow: %w", err)
 	}
 
-	if err := caller.Authorize(flow.TenantID); err != nil {
-		return approval.Flow{}, nil, approval.ErrFlowNotFound
-	}
-
-	businessBinding, err := binding.NormalizeConfig(flow.BindingMode, flow.BusinessBinding)
-	if err != nil {
-		return approval.Flow{}, nil, fmt.Errorf("normalize business binding snapshot: %w", err)
-	}
-
-	return flow, businessBinding, nil
+	return flow, nil
 }
 
-func (h *DeployFlowHandler) Handle(ctx context.Context, cmd DeployFlowCmd) (*approval.FlowVersion, error) {
+// nextVersionNumber numbers a new deployment after every version the flow
+// already has, drafts included: a version is immutable once deployed, so
+// deploying again before publishing yields a second draft rather than reusing
+// the number of the first. The caller holds the flow row lock.
+func nextVersionNumber(ctx context.Context, db orm.DB, flowID string) (int, error) {
+	var latest sql.NullInt64
+
+	if err := db.NewSelect().
+		Model((*approval.FlowVersion)(nil)).
+		SelectExpr(func(eb orm.ExprBuilder) any { return eb.MaxColumn("version") }, "latest").
+		Where(func(cb orm.ConditionBuilder) {
+			cb.Equals("flow_id", flowID)
+		}).
+		Scan(ctx, &latest); err != nil {
+		return 0, fmt.Errorf("query latest version: %w", err)
+	}
+
+	return int(latest.Int64) + 1, nil
+}
+
+// deployment is what validating a deploy yields: the parsed node data that
+// deploy persists verbatim, the form fields derived from the schema or
+// declared by the kind, and the kind's binding to freeze.
+type deployment struct {
+	nodeData map[string]approval.NodeData
+	fields   []approval.FormFieldDefinition
+	binding  *approval.BusinessBindingConfig
+}
+
+// validate checks a deploy on its own — the graph, the form, and where the two
+// meet — before creating the version.
+func (h *DeployFlowHandler) validate(ctx context.Context, cmd DeployFlowCmd, flow *approval.Flow) (*deployment, error) {
 	parsedNodeData, err := h.flowDefSvc.ValidateFlowDefinition(&cmd.FlowDefinition)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFlowDesign, err)
 	}
 
-	// Derive the flat field list from the host-owned designer document; the
-	// schema itself stays opaque and is persisted verbatim below.
-	fields, err := h.deriveFormFields(ctx, cmd.FormSchema)
-	if err != nil {
+	// A flow saved before its kind declared a code, or before codes were
+	// checked, must not gain a version business code can never start.
+	if err := h.business.CheckFlowIdentity(flow.Code, flow.BusinessKind); err != nil {
 		return nil, err
+	}
+
+	// A business flow takes its fields and binding from the kind's declaration;
+	// a form flow derives its fields from the host-owned designer document,
+	// whose schema stays opaque and is persisted verbatim below.
+	var (
+		fields          []approval.FormFieldDefinition
+		businessBinding *approval.BusinessBindingConfig
+	)
+
+	if flow.BusinessKind != nil {
+		handler, err := h.business.Require(*flow.BusinessKind)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(cmd.FormSchema) > 0 && string(cmd.FormSchema) != "null" {
+			return nil, approval.ErrInvalidFlowDesign
+		}
+
+		for _, node := range cmd.FlowDefinition.Nodes {
+			if len(node.Data) == 0 {
+				continue
+			}
+
+			var data map[string]json.RawMessage
+			if err := json.Unmarshal(node.Data, &data); err != nil {
+				return nil, fmt.Errorf("%w: node %q: %w", approval.ErrInvalidFlowDesign, node.ID, err)
+			}
+
+			if _, present := data["rollbackDataStrategy"]; present {
+				return nil, fmt.Errorf("%w: node %q: rollbackDataStrategy cannot be set on a business flow", approval.ErrInvalidFlowDesign, node.ID)
+			}
+
+			if _, present := data["fieldPermissions"]; present && node.Kind == approval.NodeStart {
+				return nil, fmt.Errorf("%w: node %q: fieldPermissions cannot be set on the start node of a business flow", approval.ErrInvalidFlowDesign, node.ID)
+			}
+		}
+
+		descriptor := handler.Describe()
+		fields = descriptor.FormFields
+
+		if businessBinding, err = h.declaredBinding(ctx, descriptor.Binding); err != nil {
+			return nil, err
+		}
+	} else {
+		fields, err = service.DeriveFormFields(ctx, h.formParser, cmd.FormSchema)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if err := h.flowDefSvc.ValidateFormFields(fields); err != nil {
 		return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFormDesign, err)
 	}
 
-	// Aggregate conditions reference form fields, so they can only be fully
-	// validated where the flow definition and form fields meet.
-	if err := h.flowDefSvc.ValidateConditionAggregates(parsedNodeData, fields); err != nil {
+	if err := validateTitleFields(flow.InstanceTitleTemplate, fields); err != nil {
+		return nil, err
+	}
+
+	// Field conditions reference form fields (aggregates over tables and scalar
+	// operator compatibility against each field's kind and multiplicity), so
+	// they can only be fully validated where the flow definition and form
+	// fields meet.
+	if err := h.flowDefSvc.ValidateConditionFields(parsedNodeData, fields); err != nil {
+		return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFlowDesign, err)
+	}
+
+	if err := h.flowDefSvc.ValidatePrincipalFields(parsedNodeData, fields); err != nil {
 		return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFlowDesign, err)
 	}
 
@@ -135,40 +216,92 @@ func (h *DeployFlowHandler) Handle(ctx context.Context, cmd DeployFlowCmd) (*app
 		return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFlowDesign, err)
 	}
 
-	// An omitted storage mode resolves to the JSON default (the displayed
-	// designer default); any other unrecognized value is a client error.
-	storageMode := cmp.Or(cmd.StorageMode, approval.StorageJSON)
-	if !storageMode.IsValid() {
-		return nil, approval.ErrInvalidStorageMode
+	return &deployment{nodeData: parsedNodeData, fields: fields, binding: businessBinding}, nil
+}
+
+// declaredBinding normalizes a kind's declared binding — the registry already
+// refused one that cannot normalize — and checks it against the live schema,
+// which may have changed since boot.
+func (h *DeployFlowHandler) declaredBinding(ctx context.Context, declared *approval.BusinessBindingConfig) (*approval.BusinessBindingConfig, error) {
+	normalized, err := binding.NormalizeConfig(declared)
+	if err != nil || normalized == nil {
+		return normalized, err
 	}
 
-	// In table mode every form field key becomes a physical column, so reject a
-	// schema whose keys cannot map to safe, unique, non-reserved identifiers now
-	// — surfaced as a form-design error the admin sees on save — instead of
-	// deferring the failure to publish, where it would surface opaquely.
-	if storageMode == approval.StorageTable {
-		if err := storage.ValidateTableFormSchema(fields); err != nil {
-			return nil, fmt.Errorf("%w: %w", approval.ErrInvalidFormDesign, err)
+	if err := h.bindingValidator.ValidateSchema(ctx, normalized); err != nil {
+		return nil, err
+	}
+
+	return normalized, nil
+}
+
+// formMigration checks the design of a flow with table storage — every field
+// key maps to a column, every conversion rule holds against the published
+// version — and returns what the version records. A flow without table storage
+// takes no rules and records nothing.
+func (h *DeployFlowHandler) formMigration(
+	ctx context.Context,
+	db orm.DB,
+	flowID string,
+	fields []approval.FormFieldDefinition,
+	rules storage.MigrationRules,
+) (*approval.FormMigration, error) {
+	formStorage, err := storage.LoadStorage(ctx, db, flowID)
+	if err != nil {
+		return nil, err
+	}
+
+	if formStorage == nil {
+		if !rules.IsEmpty() {
+			return nil, fmt.Errorf("%w: the flow has no storage tables to convert into", approval.ErrFormMigrationInvalid)
 		}
+
+		return nil, nil
 	}
 
+	if err := storage.ValidateTableFormSchema(formStorage.TableName, fields); err != nil {
+		return nil, err
+	}
+
+	return h.projector.ValidateMigration(ctx, db, formStorage, fields, rules)
+}
+
+func (h *DeployFlowHandler) Handle(ctx context.Context, cmd DeployFlowCmd) (*approval.FlowVersion, error) {
 	db := contextx.DB(ctx, h.db)
 
-	flow, businessBinding, err := loadDeployFlow(ctx, db, cmd.FlowID, cmd.Caller)
+	flow, err := loadDeployFlow(ctx, db, cmd.FlowID)
+	if err != nil {
+		return nil, err
+	}
+
+	planned, err := h.validate(ctx, cmd, &flow)
+	if err != nil {
+		return nil, err
+	}
+
+	parsedNodeData, fields := planned.nodeData, planned.fields
+
+	migration, err := h.formMigration(ctx, db, flow.ID, fields, cmd.FormMigration)
+	if err != nil {
+		return nil, err
+	}
+
+	versionNumber, err := nextVersionNumber(ctx, db, flow.ID)
 	if err != nil {
 		return nil, err
 	}
 
 	version := approval.FlowVersion{
 		FlowID:          flow.ID,
-		Version:         flow.CurrentVersion + 1,
+		Version:         versionNumber,
 		Status:          approval.VersionDraft,
 		Description:     cmd.Description,
-		StorageMode:     storageMode,
 		FlowSchema:      &cmd.FlowDefinition,
 		FormSchema:      cmd.FormSchema,
 		FormFields:      fields,
-		BusinessBinding: businessBinding,
+		BusinessBinding: planned.binding,
+		BusinessKind:    flow.BusinessKind,
+		FormMigration:   migration,
 	}
 	if _, err := db.NewInsert().
 		Model(&version).

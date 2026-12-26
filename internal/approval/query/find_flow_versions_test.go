@@ -46,10 +46,10 @@ func (s *FindFlowVersionsTestSuite) SetupSuite() {
 	s.flowID2 = flow2.ID
 
 	versions := []approval.FlowVersion{
-		{FlowID: s.flowID1, Version: 1, Status: approval.VersionDraft, StorageMode: approval.StorageJSON},
-		{FlowID: s.flowID1, Version: 2, Status: approval.VersionPublished, StorageMode: approval.StorageJSON},
-		{FlowID: s.flowID1, Version: 3, Status: approval.VersionDraft, StorageMode: approval.StorageJSON},
-		{FlowID: s.flowID2, Version: 1, Status: approval.VersionPublished, StorageMode: approval.StorageJSON},
+		{FlowID: s.flowID1, Version: 1, Status: approval.VersionDraft},
+		{FlowID: s.flowID1, Version: 2, Status: approval.VersionPublished},
+		{FlowID: s.flowID1, Version: 3, Status: approval.VersionDraft},
+		{FlowID: s.flowID2, Version: 1, Status: approval.VersionPublished},
 	}
 	for i := range versions {
 		_, err := s.db.NewInsert().Model(&versions[i]).Exec(s.ctx)
@@ -64,7 +64,6 @@ func (s *FindFlowVersionsTestSuite) TearDownSuite() {
 func (s *FindFlowVersionsTestSuite) TestSuccessWithMultipleVersions() {
 	result, err := s.handler.Handle(s.ctx, query.FindFlowVersionsQuery{
 		FlowID: s.flowID1,
-		Caller: approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should query without error")
 	s.Require().Len(result, 3, "Should find 3 versions for flow 1")
@@ -78,41 +77,13 @@ func (s *FindFlowVersionsTestSuite) TestSuccessWithMultipleVersions() {
 	s.Assert().NotEmpty(result[0].ID, "Summary should carry the version id")
 	s.Assert().Equal(s.flowID1, result[0].FlowID, "Summary should carry the flow id")
 	s.Assert().Equal(approval.VersionDraft, result[0].Status, "Summary should carry the status")
-	s.Assert().Equal(approval.StorageJSON, result[0].StorageMode, "Summary should carry the storage mode")
 	s.Assert().False(result[0].CreatedAt.Unwrap().IsZero(), "Summary should carry the deploy time")
 }
 
 func (s *FindFlowVersionsTestSuite) TestEmpty() {
 	result, err := s.handler.Handle(s.ctx, query.FindFlowVersionsQuery{
 		FlowID: "non-existent-flow-id",
-		Caller: approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should query without error")
 	s.Assert().Empty(result, "Should return empty slice for non-existent flow")
-}
-
-func (s *FindFlowVersionsTestSuite) TestForeignTenantReturnsEmptyNonNil() {
-	// Fixture flows belong to t1. A non-super-admin caller in t2 must get an
-	// empty (non-nil) slice — opaque, indistinguishable from "no such flow".
-	result, err := s.handler.Handle(s.ctx, query.FindFlowVersionsQuery{
-		FlowID: s.flowID1,
-		Caller: approval.CallerContext{TenantID: "t2"},
-	})
-	s.Require().NoError(err, "Cross-tenant access must be an opaque empty result, not an error")
-	s.Require().NotNil(result, "Result must be a non-nil empty slice for response-shape uniformity")
-	s.Assert().Empty(result, "A foreign-tenant caller must see no versions")
-}
-
-func (s *FindFlowVersionsTestSuite) TestMismatchedQueryTenantReturnsEmpty() {
-	// Even an authorized caller (super-admin) gets empty when the explicit
-	// query.TenantID does not match the flow's tenant.
-	mismatch := "t2"
-	result, err := s.handler.Handle(s.ctx, query.FindFlowVersionsQuery{
-		FlowID:   s.flowID1,
-		TenantID: &mismatch,
-		Caller:   approval.SystemCaller,
-	})
-	s.Require().NoError(err, "Mismatched tenant filter must not error")
-	s.Require().NotNil(result, "Result must be a non-nil empty slice")
-	s.Assert().Empty(result, "A query.TenantID that does not match the flow's tenant returns no versions")
 }

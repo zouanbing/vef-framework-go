@@ -25,7 +25,7 @@ type RejectTaskHandler struct {
 	taskSvc       *service.TaskService
 	nodeSvc       *service.NodeService
 	validationSvc *service.ValidationService
-	formStorage   *storage.Dispatcher
+	formStorage   *storage.Projector
 }
 
 // NewRejectTaskHandler creates a new RejectTaskHandler. formStorage refreshes
@@ -36,7 +36,7 @@ func NewRejectTaskHandler(
 	taskSvc *service.TaskService,
 	nodeSvc *service.NodeService,
 	validationSvc *service.ValidationService,
-	formStorage *storage.Dispatcher,
+	formStorage *storage.Projector,
 ) *RejectTaskHandler {
 	return &RejectTaskHandler{
 		db:            db,
@@ -50,12 +50,10 @@ func NewRejectTaskHandler(
 func (h *RejectTaskHandler) Handle(ctx context.Context, cmd RejectTaskCmd) (cqrs.Unit, error) {
 	db := contextx.DB(ctx, h.db)
 
-	tc, err := h.taskSvc.PrepareOperation(ctx, db, cmd.TaskID, cmd.Operator, cmd.Caller, cmd.FormData)
-	if err != nil {
-		return cqrs.Unit{}, err
-	}
+	action := &approval.TaskActionContext{Action: approval.ActionReject, Operator: cmd.Operator, Opinion: cmd.Opinion, FormData: cmd.FormData}
 
-	if err := h.validationSvc.ValidateOpinion(tc.Node, cmd.Opinion); err != nil {
+	tc, err := h.taskSvc.PrepareDecision(ctx, db, cmd.TaskID, cmd.Caller, action, h.validationSvc, nil)
+	if err != nil {
 		return cqrs.Unit{}, err
 	}
 
@@ -72,6 +70,11 @@ func (h *RejectTaskHandler) Handle(ctx context.Context, cmd RejectTaskCmd) (cqrs
 	// instance as rejected — so deferring this one would let the consequence
 	// reach subscribers ahead of its cause.
 	events.Add(approval.NewTaskRejectedEvent(instance, task, node, cmd.Operator, cmd.Opinion))
+
+	// Logged here for the same reason: the evaluation logs the engine's own
+	// decisions, which follow this one.
+	actionLog := h.taskSvc.BuildActionLog(instance.ID, task, cmd.Operator, approval.ActionReject, service.ActionLogParams{Opinion: cmd.Opinion, Attachments: cmd.Attachments})
+	behavior.ActionLogCollectorFromContext(ctx).Add(actionLog)
 
 	// A rejected task may still leave the node running (e.g. "any" pass rule),
 	// so unblock whatever its completion enables before evaluating the node —
@@ -98,16 +101,6 @@ func (h *RejectTaskHandler) Handle(ctx context.Context, cmd RejectTaskCmd) (cqrs
 	// Activations precede completion in the lifecycle, but only those the
 	// completion did not cancel actually happened.
 	events.Add(service.SuppressSupersededActivations(activationEvents, completionEvents)...)
-
-	actionLog := h.taskSvc.BuildActionLog(instance.ID, task, cmd.Operator, approval.ActionReject, service.ActionLogParams{Opinion: cmd.Opinion, Attachments: cmd.Attachments})
-	behavior.ActionLogCollectorFromContext(ctx).Add(actionLog)
-
-	// Status / current_node_id / finished_at are already persisted by the
-	// state machine through HandleNodeCompletion → ApplyInstanceTransition.
-	// Only form_data — mutated locally via MergeFormData — still needs writing.
-	if err := h.taskSvc.PersistInstanceFormData(ctx, db, instance); err != nil {
-		return cqrs.Unit{}, err
-	}
 
 	// Keep the table-mode physical projection in lockstep with the form_data
 	// just written — a rejecter can edit the fields a node grants them, and

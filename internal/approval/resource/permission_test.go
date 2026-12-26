@@ -22,23 +22,30 @@ func TestManagementResourceRequiredPermissions(t *testing.T) {
 		specs := collectSpecs(resource, collectors...)
 
 		expected := map[string]string{
-			"create":            "approval.flow.create",
-			"deploy":            "approval.flow.deploy",
-			"publish_version":   "approval.flow.publish",
-			"get_graph":         "approval.flow.query",
-			"find_flows":        "approval.flow.query",
-			"update":            "approval.flow.update",
-			"toggle_active":     "approval.flow.update",
-			"find_versions":     "approval.flow.query",
-			"find_initiators":   "approval.flow.query",
-			"list_kind_options": "approval.flow.query",
+			"create":                 "approval.flow.create",
+			"deploy":                 "approval.flow.deploy",
+			"publish_version":        "approval.flow.publish",
+			"enable_form_table":      "approval.flow.publish",
+			"preview_form_table":     "approval.flow.publish",
+			"disable_form_table":     "approval.flow.publish",
+			"rebuild_form_table":     "approval.flow.publish",
+			"preview_form_migration": "approval.flow.deploy",
+			"get_graph":              "approval.flow.query",
+			"find_flows":             "approval.flow.query",
+			"update":                 "approval.flow.update",
+			"toggle_active":          "approval.flow.update",
+			"assign_business_kind":   "approval.flow.update",
+			"find_versions":          "approval.flow.query",
+			"find_initiators":        "approval.flow.query",
+			"list_business_kinds":    "approval.flow.query",
+			"list_kind_options":      "approval.flow.query",
 		}
 
 		assertRequiredPermissions(t, specs, expected)
 	})
 
 	t.Run("CategoryResource", func(t *testing.T) {
-		resource := iresource.NewCategoryResource(nil)
+		resource := iresource.NewCategoryResource()
 		specs := collectSpecs(resource, collectors...)
 
 		expected := map[string]string{
@@ -76,7 +83,9 @@ func TestManagementResourceRequiredPermissions(t *testing.T) {
 			"find_action_logs":          "approval.action_log.query",
 			"get_metrics":               "approval.metrics.query",
 			"find_business_projections": "approval.binding.query",
+			"void_instance":             "approval.instance.void", "plan_void": "approval.instance.void",
 			"terminate_instance":        "approval.instance.terminate",
+			"apply_handovers":           "approval.handover.apply",
 			"reassign_task":             "approval.task.reassign",
 			"retry_business_projection": "approval.binding.retry",
 		}

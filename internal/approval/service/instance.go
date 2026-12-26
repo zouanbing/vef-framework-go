@@ -19,6 +19,8 @@ import (
 // host-registered lifecycle hooks fire together. Direct UPDATE statements
 // against apv_instance.status are a bug.
 type InstanceService struct {
+	*AnnotationService
+
 	hooks *engine.LifecycleHookRunner
 }
 
@@ -28,7 +30,7 @@ type InstanceService struct {
 // projection and invokes registered extensions inside the same tx as the
 // status change.
 func NewInstanceService(hooks *engine.LifecycleHookRunner) *InstanceService {
-	return &InstanceService{hooks: hooks}
+	return &InstanceService{AnnotationService: new(AnnotationService), hooks: hooks}
 }
 
 // LoadForUpdate loads an instance by ID with a row-level lock and asserts
@@ -42,11 +44,25 @@ func NewInstanceService(hooks *engine.LifecycleHookRunner) *InstanceService {
 // paths always populate it; making the parameter mandatory means "any
 // tenant-scoped load goes through this guard" is a compile-time invariant,
 // not a code-review hope.
-func (*InstanceService) LoadForUpdate(
+func (s *InstanceService) LoadForUpdate(
 	ctx context.Context,
 	db orm.DB,
 	instanceID string,
 	caller approval.CallerContext,
+) (*approval.Instance, error) {
+	return s.LoadForUpdateAs(ctx, db, instanceID, caller, "")
+}
+
+// LoadForUpdateAs is LoadForUpdate for a person doing the work, who passes the
+// tenant guard also when the instance's work was routed to them from another
+// tenant (see AllowsInstanceAccess). Operations that are the applicant's or an
+// administrator's use LoadForUpdate and stay within the caller's tenant.
+func (*InstanceService) LoadForUpdateAs(
+	ctx context.Context,
+	db orm.DB,
+	instanceID string,
+	caller approval.CallerContext,
+	userID string,
 ) (*approval.Instance, error) {
 	instance := &approval.Instance{}
 	instance.ID = instanceID
@@ -63,7 +79,12 @@ func (*InstanceService) LoadForUpdate(
 		return nil, fmt.Errorf("load instance: %w", err)
 	}
 
-	if !caller.Allows(instance.TenantID) {
+	allowed, err := AllowsInstanceAccess(ctx, db, caller, instance.ID, instance.TenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	if !allowed {
 		return nil, approval.ErrInstanceNotFound
 	}
 
@@ -124,8 +145,9 @@ func (*InstanceService) ApplyRollbackFormData(
 
 // Transition validates the instance status transition through the state
 // machine, applies it atomically with an optimistic-lock UPDATE, and runs
-// the business projection plus lifecycle hooks for every transition
-// (final-state logic in a hook checks to.IsFinal()).
+// the business projection plus lifecycle hooks for every transition.
+// Hooks for successful approval check running → approved. IsFinal also
+// includes voided, which is reached after approval.
 //
 // extraCols lists additional columns the caller pre-populated on instance
 // and wants persisted in the same UPDATE (e.g. "finished_at",
@@ -141,8 +163,14 @@ func (s *InstanceService) Transition(
 	to approval.InstanceStatus,
 	extraCols ...string,
 ) error {
+	from := instance.Status
+
 	err := engine.ApplyInstanceTransitionWithHooks(ctx, db, instance, to, s.hooks, extraCols...)
 	if err == nil {
+		if from == approval.InstanceReturned && (to == approval.InstanceWithdrawn || to == approval.InstanceTerminated) {
+			return s.discardResponses(ctx, db, instance.ID)
+		}
+
 		return nil
 	}
 

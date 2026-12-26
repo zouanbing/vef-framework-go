@@ -5,12 +5,12 @@ import (
 	"fmt"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/orm"
 )
 
-// LifecycleHookRunner aggregates host-registered InstanceLifecycleHook
-// implementations and invokes each of them; the order is unspecified (FX
-// value groups carry no ordering), so hooks must not depend on one another.
+// LifecycleHookRunner invokes the matching business handler's lifecycle hook
+// first, then the global hooks. FX value groups leave the global order unspecified.
 // A non-nil error short-circuits the remaining hooks so the caller can roll
 // back the surrounding transaction.
 //
@@ -19,6 +19,7 @@ import (
 // hooks are reserved for cases that must run inside the business
 // transaction.
 type LifecycleHookRunner struct {
+	business  *business.Registry
 	projector InstanceProjector
 	hooks     []approval.InstanceLifecycleHook
 }
@@ -32,12 +33,29 @@ type InstanceProjector interface {
 
 // NewLifecycleHookRunner constructs a runner from the engine projector and FX
 // group of host hooks.
-func NewLifecycleHookRunner(projector InstanceProjector, hooks []approval.InstanceLifecycleHook) *LifecycleHookRunner {
-	return &LifecycleHookRunner{projector: projector, hooks: hooks}
+func NewLifecycleHookRunner(projector InstanceProjector, hooks []approval.InstanceLifecycleHook, registry *business.Registry) *LifecycleHookRunner {
+	return &LifecycleHookRunner{business: registry, projector: projector, hooks: hooks}
+}
+
+func (r *LifecycleHookRunner) scoped(instance *approval.Instance) approval.InstanceLifecycleHook {
+	if instance.BusinessKind == nil {
+		return nil
+	}
+
+	h, _ := r.business.Lookup(*instance.BusinessKind)
+	hook, _ := h.(approval.InstanceLifecycleHook)
+
+	return hook
 }
 
 // OnInstanceCreated invokes every registered hook's OnInstanceCreated.
 func (r *LifecycleHookRunner) OnInstanceCreated(ctx context.Context, db orm.DB, instance *approval.Instance) error {
+	if hook := r.scoped(instance); hook != nil {
+		if err := hook.OnInstanceCreated(ctx, db, instance); err != nil {
+			return fmt.Errorf("business lifecycle on creation: %w", err)
+		}
+	}
+
 	for i, h := range r.hooks {
 		if err := h.OnInstanceCreated(ctx, db, instance); err != nil {
 			return fmt.Errorf("lifecycle hook[%d].OnInstanceCreated: %w", i, err)
@@ -58,6 +76,12 @@ func (r *LifecycleHookRunner) OnInstanceTransition(ctx context.Context, db orm.D
 	if r.projector != nil {
 		if err := r.projector.Project(ctx, db, instance); err != nil {
 			return fmt.Errorf("business projection: %w", err)
+		}
+	}
+
+	if hook := r.scoped(instance); hook != nil {
+		if err := hook.OnInstanceTransition(ctx, db, instance, from, to); err != nil {
+			return fmt.Errorf("business lifecycle on transition: %w", err)
 		}
 	}
 

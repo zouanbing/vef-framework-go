@@ -18,6 +18,7 @@ var Module = fx.Module(
 		NewPublishVersionHandler,
 		NewUpdateFlowHandler,
 		NewToggleFlowActiveHandler,
+		NewAssignFlowBusinessKindHandler,
 		// Commands — Task processing
 		NewApproveTaskHandler,
 		NewRejectTaskHandler,
@@ -28,12 +29,15 @@ var Module = fx.Module(
 		NewWithdrawInstanceHandler,
 		NewResubmitInstanceHandler,
 		NewAddCCHandler,
+		NewSaveAnnotationHandler, NewDeleteAnnotationHandler,
 		NewMarkCCReadHandler,
 		NewAddAssigneeHandler,
 		NewRemoveAssigneeHandler,
 		NewUrgeTaskHandler,
+		NewVoidInstanceHandler,
 		NewTerminateInstanceHandler,
 		NewReassignTaskHandler,
+		NewApplyHandoversHandler,
 		NewRetryBusinessProjectionHandler,
 	),
 
@@ -48,6 +52,7 @@ func registerHandlers(
 	publishVersion *PublishVersionHandler,
 	updateFlow *UpdateFlowHandler,
 	toggleFlowActive *ToggleFlowActiveHandler,
+	assignFlowBusinessKind *AssignFlowBusinessKindHandler,
 	approveTask *ApproveTaskHandler,
 	rejectTask *RejectTaskHandler,
 	transferTask *TransferTaskHandler,
@@ -56,12 +61,15 @@ func registerHandlers(
 	withdraw *WithdrawInstanceHandler,
 	resubmit *ResubmitInstanceHandler,
 	addCC *AddCCHandler,
+	saveAnnotation *SaveAnnotationHandler, deleteAnnotation *DeleteAnnotationHandler,
 	markCCRead *MarkCCReadHandler,
 	addAssignee *AddAssigneeHandler,
 	removeAssignee *RemoveAssigneeHandler,
 	urgeTask *UrgeTaskHandler,
+	voidInstance *VoidInstanceHandler,
 	terminateInstance *TerminateInstanceHandler,
 	reassignTask *ReassignTaskHandler,
+	applyHandovers *ApplyHandoversHandler,
 	retryBusinessProjection *RetryBusinessProjectionHandler,
 ) {
 	// Commands — Flow
@@ -70,6 +78,7 @@ func registerHandlers(
 	cqrs.Register(bus, publishVersion)
 	cqrs.Register(bus, updateFlow)
 	cqrs.Register(bus, toggleFlowActive)
+	cqrs.Register(bus, assignFlowBusinessKind)
 
 	// Commands — Task processing
 	cqrs.Register(bus, approveTask)
@@ -82,11 +91,15 @@ func registerHandlers(
 	cqrs.Register(bus, withdraw)
 	cqrs.Register(bus, resubmit)
 	cqrs.Register(bus, addCC)
+	cqrs.Register(bus, saveAnnotation)
+	cqrs.Register(bus, deleteAnnotation)
 	cqrs.Register(bus, markCCRead)
 	cqrs.Register(bus, addAssignee)
 	cqrs.Register(bus, removeAssignee)
 	cqrs.Register(bus, urgeTask)
+	cqrs.Register(bus, voidInstance)
 	cqrs.Register(bus, terminateInstance)
 	cqrs.Register(bus, reassignTask)
+	cqrs.Register(bus, applyHandovers)
 	cqrs.Register(bus, retryBusinessProjection)
 }

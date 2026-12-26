@@ -11,6 +11,7 @@ import (
 	"github.com/coldsmirk/vef-framework-go/approval/admin"
 	"github.com/coldsmirk/vef-framework-go/approval/my"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/storage"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/page"
 )
@@ -37,6 +38,7 @@ func TestRegisterHandlers(t *testing.T) {
 		new(FindMyCCRecordsHandler),
 		new(GetMyPendingCountsHandler),
 		new(GetMyInstanceDetailHandler),
+		new(GetInstanceProgressHandler),
 		new(FindAvailableFlowsHandler),
 		new(GetStartFormHandler),
 		new(FindAdminInstancesHandler),
@@ -47,8 +49,10 @@ func TestRegisterHandlers(t *testing.T) {
 		new(FindFlowsHandler),
 		new(FindFlowVersionsHandler),
 		new(FindFlowInitiatorsHandler),
+		new(ListBusinessKindsHandler),
 		new(ListKindOptionsHandler),
-		new(GetMetricsHandler),
+		new(PlanVoidHandler), new(GetMetricsHandler),
+		new(PreviewFormMigrationHandler),
 	)
 
 	// For each expected query type, send a zero-value query and confirm the bus
@@ -58,6 +62,13 @@ func TestRegisterHandlers(t *testing.T) {
 		name string
 		send func() error
 	}{
+		{"PlanVoid", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[PlanVoidQuery, *approval.VoidPreview](context.Background(), bus, PlanVoidQuery{})
+
+			return err
+		}},
 		{"GetFlowGraph", func() (err error) {
 			defer recoverDispatch(&err)
 
@@ -104,6 +115,13 @@ func TestRegisterHandlers(t *testing.T) {
 			defer recoverDispatch(&err)
 
 			_, err = cqrs.Send[GetMyInstanceDetailQuery, *my.InstanceDetail](context.Background(), bus, GetMyInstanceDetailQuery{})
+
+			return err
+		}},
+		{"GetInstanceProgress", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[GetInstanceProgressQuery, *approval.InstanceProgress](context.Background(), bus, GetInstanceProgressQuery{})
 
 			return err
 		}},
@@ -190,6 +208,13 @@ func TestRegisterHandlers(t *testing.T) {
 			defer recoverDispatch(&err)
 
 			_, err = cqrs.Send[GetMetricsQuery, *admin.Metrics](context.Background(), bus, GetMetricsQuery{})
+
+			return err
+		}},
+		{"PreviewFormMigration", func() (err error) {
+			defer recoverDispatch(&err)
+
+			_, err = cqrs.Send[PreviewFormMigrationQuery, *storage.Preview](context.Background(), bus, PreviewFormMigrationQuery{})
 
 			return err
 		}},

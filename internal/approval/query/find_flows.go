@@ -16,13 +16,20 @@ type FindFlowsQuery struct {
 	cqrs.BaseQuery
 	page.Pageable
 
-	TenantID    *string
-	CategoryID  *string
-	Keyword     *string
-	IsActive    *bool
-	Labels      map[string]string
-	BindingMode *approval.BindingMode
-	Caller      approval.CallerContext
+	// TenantID narrows the list to one tenant's flows, shared ones included,
+	// and lists every tenant's when nil. Managing flow definitions is gated by
+	// permission, not by the caller's own tenant.
+	TenantID *string
+	// IncludeShared adds to TenantID's flows the shared flows of other tenants
+	// that it has not replaced with a flow of its own — every flow a start by
+	// code would find in that tenant. It has no effect without TenantID.
+	IncludeShared bool
+	CategoryID    *string
+	Keyword       *string
+	IsActive      *bool
+	Labels        map[string]string
+	BusinessKind  *approval.BusinessKind
+	FormOnly      bool
 }
 
 // FindFlowsHandler handles the FindFlowsQuery.
@@ -36,31 +43,18 @@ func NewFindFlowsHandler(db orm.DB) *FindFlowsHandler {
 }
 
 func (h *FindFlowsHandler) Handle(ctx context.Context, query FindFlowsQuery) (*page.Page[approval.Flow], error) {
+	if query.FormOnly && query.BusinessKind != nil {
+		return nil, errConflictingFlowFilters
+	}
+
 	db := contextx.DB(ctx, h.db)
-
-	// TenantScopeFilter is the single source of truth for the tenant filter:
-	// super-admin keeps the caller-supplied override (possibly empty for
-	// cross-tenant view); every other caller is pinned to their own tenant
-	// regardless of what the client sent, and fails closed if it has none.
-	// Mirrors the admin resource's resolveTenantFilter helper.
-	override := ""
-	if query.TenantID != nil {
-		override = *query.TenantID
-	}
-
-	scope, err := query.Caller.TenantScopeFilter(override)
-	if err != nil {
-		return nil, err
-	}
-
-	query.TenantID = scope
 
 	var flows []approval.Flow
 
 	sq := db.NewSelect().Model(&flows).
 		Where(func(cb orm.ConditionBuilder) {
 			cb.ApplyIf(query.TenantID != nil, func(cb orm.ConditionBuilder) {
-				cb.Equals("tenant_id", *query.TenantID)
+				applyFlowTenant(cb, *query.TenantID, query.IncludeShared)
 			}).
 				ApplyIf(query.CategoryID != nil, func(cb orm.ConditionBuilder) {
 					cb.Equals("category_id", *query.CategoryID)
@@ -71,9 +65,10 @@ func (h *FindFlowsHandler) Handle(ctx context.Context, query FindFlowsQuery) (*p
 				ApplyIf(query.Keyword != nil, func(cb orm.ConditionBuilder) {
 					cb.Contains("name", *query.Keyword)
 				}).
-				ApplyIf(query.BindingMode != nil, func(cb orm.ConditionBuilder) {
-					cb.Equals("binding_mode", *query.BindingMode)
-				})
+				ApplyIf(query.BusinessKind != nil, func(cb orm.ConditionBuilder) {
+					cb.Equals("business_kind", *query.BusinessKind)
+				}).
+				ApplyIf(query.FormOnly, func(cb orm.ConditionBuilder) { cb.IsNull("business_kind") })
 
 			applyLabelsFilter(cb, query.Labels)
 		}).
@@ -89,4 +84,31 @@ func (h *FindFlowsHandler) Handle(ctx context.Context, query FindFlowsQuery) (*p
 	result := page.New(query.Pageable, count, flows)
 
 	return &result, nil
+}
+
+// applyFlowTenant narrows a flow list to the flows of tenantID and, with
+// includeShared, adds the shared flows of other tenants whose code tenantID
+// has not taken for a flow of its own — the flows a start by code would find
+// there (service.FindStartFlow). A shared flow of tenantID itself is among its
+// own flows.
+func applyFlowTenant(cb orm.ConditionBuilder, tenantID string, includeShared bool) {
+	if !includeShared {
+		cb.Equals("tenant_id", tenantID)
+
+		return
+	}
+
+	cb.Group(func(cb orm.ConditionBuilder) {
+		cb.Equals("tenant_id", tenantID).
+			OrGroup(func(cb orm.ConditionBuilder) {
+				cb.IsTrue("is_shared").
+					NotInSubQuery("code", func(sq orm.SelectQuery) {
+						sq.Model((*approval.Flow)(nil)).
+							Select("code").
+							Where(func(cb orm.ConditionBuilder) {
+								cb.Equals("tenant_id", tenantID)
+							})
+					})
+			})
+	})
 }

@@ -2,11 +2,14 @@ package resource_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
 
+	vef "github.com/coldsmirk/vef-framework-go"
 	"github.com/coldsmirk/vef-framework-go/api"
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/internal/apptest"
@@ -42,10 +45,12 @@ type FlowSetup struct {
 type InstanceResourceTestSuite struct {
 	apptest.Suite
 
-	ctx        context.Context
-	db         orm.DB
-	token      string
-	categoryID string
+	ctx             context.Context
+	db              orm.DB
+	token           string
+	categoryID      string
+	handoverEnabled atomic.Bool
+	voidBooking     BookingHandler
 
 	// Flow setups
 	simple   FlowSetup // Start → End
@@ -63,13 +68,45 @@ type InstanceResourceTestSuite struct {
 	otherUserToken string // other-user (permission denied tests)
 }
 
+func (s *InstanceResourceTestSuite) ResolveHandovers(context.Context, *approval.HandoverContext, []string) (map[string]approval.Handover, error) {
+	if !s.handoverEnabled.Load() {
+		return nil, nil
+	}
+
+	return map[string]approval.Handover{"approver-2": {Successor: &approval.UserInfo{ID: "manager-1", Name: "Manager"}, Reason: "Changed role"}}, nil
+}
+
+func (s *InstanceResourceTestSuite) TestApplyHandoversRPC() {
+	data := s.startInstance(s.formField.FlowCode, map[string]any{"approver": "approver-2"})
+	instanceID := data["id"].(string)
+
+	s.handoverEnabled.Store(true)
+	defer s.handoverEnabled.Store(false)
+
+	res := s.adminRPCCall("apply_handovers", map[string]any{"userIds": []string{"approver-2"}})
+	s.Require().True(res.IsOk(), "Admin RPC should apply handovers")
+	report := s.ReadDataAsMap(res.Data)
+	s.Len(report["transferred"], 1, "Report must identify the migrated work")
+	s.Empty(report["unassigned"], "No work lacked a successor")
+	s.Empty(report["awaitingApplicant"], "Running instance should not be awaiting applicant")
+	tasks := s.findPendingTasks(instanceID)
+	s.Require().Len(tasks, 1, "Should retain the existing task")
+	s.Equal("manager-1", tasks[0]["assigneeId"], "Host resolver must control the final seat")
+	s.Equal("approver-2", tasks[0]["predecessor"].(map[string]any)["id"], "Task list must report predecessor as a nested person")
+}
+
 func TestInstanceResource(t *testing.T) {
 	suite.Run(t, new(InstanceResourceTestSuite))
 }
 
 func (s *InstanceResourceTestSuite) SetupSuite() {
 	s.ctx = context.Background()
-	s.db, s.token = setupResourceApp(&s.Suite)
+	s.db, s.token = setupResourceApp(
+		&s.Suite,
+		vef.ProvideApprovalHandoverResolver(func() approval.HandoverResolver { return s }),
+		vef.ProvideApprovalBusinessHandler(func() approval.BusinessHandler { return &s.voidBooking }),
+		vef.ProvideApprovalBusinessHandler(func() approval.BusinessHandler { return OrderHandler{kind: "invoice"} }),
+	)
 
 	// Create shared category
 	cat := &approval.FlowCategory{
@@ -83,12 +120,17 @@ func (s *InstanceResourceTestSuite) SetupSuite() {
 	s.categoryID = cat.ID
 
 	// Pre-build flows
-	s.simple = s.createAndPublishFlow("res-simple", "Simple Flow", simpleFlowDef())
-	s.approval = s.createAndPublishFlow("res-approval", "Approval Flow", approvalFlowDef())
-	s.complex = s.createAndPublishFlow("res-complex", "Complex Flow", complexFlowDef())
-	s.parallel = s.createAndPublishFlow("res-parallel", "Parallel Flow", parallelApprovalFlowDef())
-	s.noCC = s.createAndPublishFlow("res-no-cc", "No CC Flow", noManualCCFlowDef())
-	s.formField = s.createAndPublishFlow("res-form-field", "Form Field Flow", formFieldFlowDef())
+	s.simple = s.createAndPublishFlow("res-simple", "Simple Flow", simpleFlowDef(), nil)
+	s.approval = s.createAndPublishFlow("res-approval", "Approval Flow", approvalFlowDef(), nil)
+	s.complex = s.createAndPublishFlow("res-complex", "Complex Flow", complexFlowDef(), nil)
+	s.parallel = s.createAndPublishFlow("res-parallel", "Parallel Flow", parallelApprovalFlowDef(), nil)
+	s.noCC = s.createAndPublishFlow("res-no-cc", "No CC Flow", noManualCCFlowDef(), nil)
+	s.formField = s.createAndPublishFlow(
+		"res-form-field",
+		"Form Field Flow",
+		formFieldFlowDef(),
+		json.RawMessage(`{"version":2,"presentations":{"pc":{"children":[{"id":"F1","type":"textfield","key":"approver","label":"Approver"}]}}}`),
+	)
 
 	// Generate tokens for multiple users
 	s.approver2Token = s.GenerateToken(newTenantUser("approver-2", "Approver 2"))
@@ -109,22 +151,20 @@ func (s *InstanceResourceTestSuite) TearDownTest() {
 // --- Suite-local RPC helpers ---
 
 // createAndPublishFlow creates, deploys, and publishes a flow via RPC calls.
-func (s *InstanceResourceTestSuite) createAndPublishFlow(code, name string, def approval.FlowDefinition) FlowSetup {
-	// Create flow
-	resp := s.MakeRPCRequestWithToken(api.Request{
-		Resource: "approval/flow",
-		Action:   "create",
-		Version:  "v1",
-		Params: map[string]any{
-			"tenantId":               "default",
-			"code":                   code,
-			"name":                   name,
-			"categoryId":             s.categoryID,
-			"bindingMode":            "standalone",
-			"isAllInitiationAllowed": true,
-			"instanceTitleTemplate":  name + " {{.instanceNo}}",
-		},
-	}, s.token)
+func (s *InstanceResourceTestSuite) createAndPublishFlow(code, name string, def approval.FlowDefinition, schema json.RawMessage, kind ...approval.BusinessKind) FlowSetup {
+	params := map[string]any{
+		"tenantId":               "default",
+		"code":                   code,
+		"name":                   name,
+		"categoryId":             s.categoryID,
+		"isAllInitiationAllowed": true,
+		"instanceTitleTemplate":  name + " {{.instanceNo}}",
+	}
+	if len(kind) > 0 {
+		params["businessKind"] = kind[0]
+	}
+
+	resp := s.MakeRPCRequestWithToken(api.Request{Resource: "approval/flow", Action: "create", Version: "v1", Params: params}, s.token)
 	s.Require().Equal(http.StatusOK, resp.StatusCode, "Create flow RPC should return HTTP 200")
 	res := s.ReadResult(resp)
 	s.Require().True(res.IsOk(), "Should create flow: "+code)
@@ -139,6 +179,7 @@ func (s *InstanceResourceTestSuite) createAndPublishFlow(code, name string, def 
 		Params: map[string]any{
 			"flowId":         flowID,
 			"flowDefinition": toMap(def),
+			"formSchema":     schema,
 		},
 	}, s.token)
 	s.Require().Equal(http.StatusOK, resp.StatusCode, "Deploy flow RPC should return HTTP 200")
@@ -299,6 +340,33 @@ func (s *InstanceResourceTestSuite) TestStartApprovalFlowRunning() {
 
 	tasks := s.findPendingTasks(instanceID)
 	s.Assert().NotEmpty(tasks, "Approval flow should create pending tasks")
+}
+
+func (s *InstanceResourceTestSuite) TestIdempotentRPC() {
+	start := map[string]any{"flowCode": s.approval.FlowCode, "idempotencyKey": "start-rpc", "formData": map[string]any{"number": json.Number("9007199254740992")}}
+	first := s.rpcCall("start", start)
+	s.Require().True(first.IsOk(), "Keyed start should succeed")
+	id := s.ReadDataAsMap(first.Data)["id"]
+	s.Require().True(s.rpcCall("withdraw", map[string]any{"instanceId": id, "reason": "Revise"}).IsOk(), "Should change the state before retry")
+	retry := s.rpcCall("start", start)
+	s.Require().True(retry.IsOk(), "Keyed start should replay")
+	s.Equal(id, s.ReadDataAsMap(retry.Data)["id"], "Start replay should return the original instance")
+	s.Equal("withdrawn", s.ReadDataAsMap(retry.Data)["status"], "Start replay returns the current status")
+
+	start["formData"] = map[string]any{"number": json.Number("9007199254740993")}
+	s.assertErrorCode(s.rpcCall("start", start), approval.ErrCodeIdempotencyConflict, "Distinct integers that round to the same float must conflict")
+
+	resubmit := map[string]any{"instanceId": id, "idempotencyKey": "resubmit-rpc", "formData": map[string]any{"number": json.Number("100.10")}}
+	for range 2 {
+		response := s.rpcCall("resubmit", resubmit)
+		s.Require().True(response.IsOk(), "Both resubmissions should succeed")
+		s.Nil(response.Data, "Resubmit keeps its empty success response")
+
+		resubmit["formData"] = map[string]any{"number": json.Number("1.001e2")}
+	}
+
+	resubmit["formData"] = map[string]any{"changed": true}
+	s.assertErrorCode(s.rpcCall("resubmit", resubmit), approval.ErrCodeIdempotencyConflict, "Changing an existing submission is a conflict")
 }
 
 func (s *InstanceResourceTestSuite) TestStartFlowNotFound() {
@@ -1019,6 +1087,32 @@ func (s *InstanceResourceTestSuite) TestQuery() {
 		})
 		s.Assert().True(res.IsOk(), "Should get action logs")
 	})
+}
+
+// TestGetProgress follows an instance as its approver, as someone the business
+// kind lets see the record, and as someone neither admits.
+func (s *InstanceResourceTestSuite) TestGetProgress() {
+	booking := s.createAndPublishFlow("progress-booking", "Booking", approvalFlowDef(), nil, "booking")
+	id := s.startInstance(booking.FlowCode, map[string]any{"room": "301"})["id"].(string)
+	deskToken := s.GenerateToken(newTenantUser("desk-1", "Front Desk", "front-desk"))
+
+	for name, token := range map[string]string{"Participant": s.token, "RecordViewer": deskToken} {
+		s.Run(name, func() {
+			res := s.rpcCall("get_progress", map[string]any{"instanceId": id}, token)
+			s.Require().True(res.IsOk(), "Should follow the instance: %v", res)
+
+			progress := s.ReadDataAsMap(res.Data)
+			s.Equal(id, s.ReadDataAsMap(progress["instance"])["instanceId"], "Should return the requested instance")
+			s.NotEmpty(progress["timeline"], "Should carry the timeline")
+			s.NotEmpty(s.ReadDataAsMap(progress["flowGraph"])["nodes"], "Should carry the flow graph")
+			s.Len(progress, 3, "Progress carries nothing beside the instance, its timeline and its graph")
+		})
+	}
+
+	s.assertErrorCode(s.rpcCall("get_progress", map[string]any{"instanceId": id}, s.otherUserToken), approval.ErrCodeAccessDenied, "Neither participation nor the kind admits this user")
+
+	detail := s.voidRPC("my", "get_instance_detail", api.Params{"instanceId": id}, deskToken)
+	s.assertErrorCode(detail, approval.ErrCodeAccessDenied, "Seeing the progress does not open the detail with its form")
 }
 
 func (s *InstanceResourceTestSuite) TestConditionRouting() {

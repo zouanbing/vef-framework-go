@@ -307,6 +307,18 @@ func TestNeedsResetByCycle(t *testing.T) {
 		})
 	})
 
+	// Values naming the same instant can still carry different Location
+	// pointers (a fixed zone with the local offset, here); comparing period
+	// starts with == would read that as a new period and reset the counter.
+	t.Run("SameDayUnderAnotherLocation", func(t *testing.T) {
+		earlier := timex.DateTime(time.Date(2024, 6, 15, 1, 0, 0, 0, time.Local))
+		_, offset := time.Time(now).Zone()
+		relabeled := timex.DateTime(time.Time(now).In(time.FixedZone("", offset)))
+		rule := &Rule{ResetCycle: ResetDaily, LastResetAt: &earlier}
+
+		assert.False(t, needsResetByCycle(rule, relabeled), "The same day under another Location should not reset")
+	})
+
 	t.Run("UnknownCycleDoesNotReset", func(t *testing.T) {
 		yesterday := timex.DateTime(time.Time(now).AddDate(0, 0, -1))
 		rule := &Rule{ResetCycle: "X", LastResetAt: &yesterday}

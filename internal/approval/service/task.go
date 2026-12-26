@@ -9,8 +9,10 @@ import (
 
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/behavior"
+	"github.com/coldsmirk/vef-framework-go/internal/approval/business"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/engine"
 	"github.com/coldsmirk/vef-framework-go/internal/approval/shared"
+	"github.com/coldsmirk/vef-framework-go/mold"
 	"github.com/coldsmirk/vef-framework-go/orm"
 	"github.com/coldsmirk/vef-framework-go/result"
 	"github.com/coldsmirk/vef-framework-go/timex"
@@ -21,16 +23,17 @@ type TaskContext struct {
 	Instance *approval.Instance
 	Task     *approval.Task
 	Node     *approval.FlowNode
-	// FormFields is the flow version's parsed form fields. PrepareOperation
-	// loads them (only when the node grants field permissions) so submitted-value
-	// validation and the approve/handle required-permission check share one
-	// query; nil for permission-less nodes and for contexts loaded directly via
-	// LoadTaskContextForNodeOperation.
+	// FormFields holds the frozen version catalog for validating business
+	// snapshots and node-level form edits, including required fields.
 	FormFields []approval.FormFieldDefinition
 }
 
 // TaskContextLoadOptions controls validations when loading task operation context.
 type TaskContextLoadOptions struct {
+	// OperatorID is the person doing the work. Naming it also lets them past
+	// the tenant guard when the instance's work was routed to them from
+	// another tenant; an administrative operation leaves it empty and stays
+	// within its caller's tenant.
 	OperatorID              string
 	RequireOperatorAssignee bool
 	RequireTaskPending      bool
@@ -50,16 +53,27 @@ var cancelableTaskStatuses = []string{string(approval.TaskPending), string(appro
 
 // TaskService provides task-level domain operations.
 type TaskService struct {
+	*AnnotationService
+
+	business         *business.Registry
 	formDataMaxBytes int
+	codeSets         mold.CodeSetLoader
 }
 
 // NewTaskService creates a new TaskService.
 func NewTaskService(opts ...Option) *TaskService {
-	return &TaskService{formDataMaxBytes: resolveOptions(opts).formDataMaxBytes}
+	resolved := resolveOptions(opts)
+
+	return &TaskService{
+		AnnotationService: new(AnnotationService),
+		business:          resolved.business,
+		formDataMaxBytes:  resolved.formDataMaxBytes,
+		codeSets:          resolved.codeSets,
+	}
 }
 
 // FinishTask transitions a task to the given status and sets its FinishedAt timestamp.
-func (*TaskService) FinishTask(ctx context.Context, db orm.DB, task *approval.Task, status approval.TaskStatus) error {
+func (s *TaskService) FinishTask(ctx context.Context, db orm.DB, task *approval.Task, status approval.TaskStatus) error {
 	originalStatus := task.Status
 	if !engine.TaskStateMachine.CanTransition(originalStatus, status) {
 		return approval.ErrInvalidTaskTransition
@@ -96,15 +110,10 @@ func (*TaskService) FinishTask(ctx context.Context, db orm.DB, task *approval.Ta
 	task.Status = status
 	task.FinishedAt = &finishedAt
 
-	return nil
+	return s.DiscardTaskDrafts(ctx, db, task.ID)
 }
 
-// PersistInstanceFormData writes back only the instance's form_data column.
-// Task-action handlers (approve / reject / transfer) mutate form_data locally
-// via MergeFormData while the state machine already persists status /
-// current_node_id / finished_at, so this is the single column those handlers
-// still need to flush — shared here so the verbatim UPDATE is not copy-pasted.
-func (*TaskService) PersistInstanceFormData(ctx context.Context, db orm.DB, instance *approval.Instance) error {
+func persistDecisionSnapshot(ctx context.Context, db orm.DB, instance *approval.Instance) error {
 	if _, err := db.NewUpdate().
 		Model(instance).
 		Select("form_data").
@@ -209,14 +218,16 @@ func (s *TaskService) ActivateNextSequentialTask(ctx context.Context, db orm.DB,
 			}
 
 			// The pass happened without the approver acting: same audit trail
-			// as a manual approval — a system-operated task-approved event,
-			// plus an action log entry when the request-scoped collector is
-			// present (outside the CQRS pipeline the event remains the record).
+			// as a manual approval — a system-operated task-approved event
+			// plus an action log entry.
 			events = append(events, approval.NewTaskApprovedEvent(
 				instance, &nextTask, node,
 				shared.SystemOperator, engine.AutoPassReasonSameApplicant,
 			))
-			appendSystemTaskActionLog(ctx, &nextTask, engine.AutoPassReasonSameApplicant)
+
+			if err := recordSystemTaskActionLog(ctx, db, &nextTask, engine.AutoPassReasonSameApplicant); err != nil {
+				return nil, err
+			}
 
 			continue
 		}
@@ -239,21 +250,15 @@ func shouldAutoPassSameApplicant(instance *approval.Instance, node *approval.Flo
 		task.AddAssigneeType == nil
 }
 
-// appendSystemTaskActionLog records a system-operated action log for a
-// task-scoped engine decision when the request-scoped collector is available,
-// mirroring the engine's recordSystemActionLog.
-func appendSystemTaskActionLog(ctx context.Context, task *approval.Task, reason string) {
-	collector, ok := behavior.TryActionLogCollectorFromContext(ctx)
-	if !ok {
-		return
-	}
-
+// recordSystemTaskActionLog records a system-operated action log for a
+// task-scoped engine decision, mirroring the engine's recordSystemActionLog.
+func recordSystemTaskActionLog(ctx context.Context, db orm.DB, task *approval.Task, reason string) error {
 	entry := shared.SystemOperator.NewActionLog(task.InstanceID, approval.ActionExecute)
 	entry.NodeID = new(task.NodeID)
 	entry.TaskID = new(task.ID)
 	entry.Opinion = new(reason)
 
-	collector.Add(entry)
+	return behavior.RecordActionLogs(ctx, db, entry)
 }
 
 // SplitQueueAdvanceDecisions separates the system decision events a queue
@@ -555,7 +560,7 @@ func (s *TaskService) CancelInstanceTasks(ctx context.Context, db orm.DB, instan
 // returns their cancellation events in load order. Canceled tasks may span
 // several nodes (instance-wide cancellation), so node names for the events
 // are batch-loaded by ID.
-func (*TaskService) cancelActiveTasks(ctx context.Context, db orm.DB, instance *approval.Instance, reason string, filter func(orm.ConditionBuilder)) ([]approval.DomainEvent, error) {
+func (s *TaskService) cancelActiveTasks(ctx context.Context, db orm.DB, instance *approval.Instance, reason string, filter func(orm.ConditionBuilder)) ([]approval.DomainEvent, error) {
 	var tasks []approval.Task
 
 	if err := db.NewSelect().
@@ -586,6 +591,10 @@ func (*TaskService) cancelActiveTasks(ctx context.Context, db orm.DB, instance *
 		}).
 		Exec(ctx); err != nil {
 		return nil, fmt.Errorf("cancel tasks: %w", err)
+	}
+
+	if err := s.DiscardTaskDrafts(ctx, db, taskIDs...); err != nil {
+		return nil, err
 	}
 
 	nodeByID, err := loadNodesByID(ctx, db, tasks)
@@ -703,56 +712,69 @@ func (*TaskService) IsAuthorizedForNodeOperation(ctx context.Context, db orm.DB,
 	return slices.Contains(flow.AdminUserIDs, operatorID), nil
 }
 
-// isDecisionParticipant reports whether userID carries responsibility for the
-// instance's decision: the applicant, or anyone a task on the instance was ever
-// opened on — held directly (assignee_id) or handed to a delegate while the
-// slot stayed theirs (delegator_id). Observers are excluded; CC recipients are
-// deliberately not part of this set.
-//
-// Both handoff shapes must land here. A transfer opens a new task on the
-// transferee and leaves the original row's assignee_id intact, so the person
-// who handed the work on still matches; a delegation instead moves them to
-// delegator_id, so matching assignee_id alone would deny the same
-// organizational situation purely because of how it is stored.
-//
-// DB errors are propagated; a not-found instance maps to
-// approval.ErrInstanceNotFound.
-func isDecisionParticipant(ctx context.Context, db orm.DB, instanceID, userID string) (bool, error) {
-	var instance approval.Instance
-
-	instance.ID = instanceID
-
-	if err := db.NewSelect().
-		Model(&instance).
-		Select("applicant_id").
-		WherePK().
-		Scan(ctx); err != nil {
-		if result.IsRecordNotFound(err) {
-			return false, approval.ErrInstanceNotFound
-		}
-
-		return false, fmt.Errorf("load instance: %w", err)
-	}
-
-	if instance.ApplicantID == userID {
+// AllowsInstanceAccess reports whether caller may act on an instance of
+// instanceTenantID as userID, the person doing the work. A caller of the
+// instance's tenant may; so may a person the work was routed to — the assignee
+// of one of its tasks or a CC recipient — whatever tenant they act in, since a
+// flow spanning tenants hands tasks to people of other tenants than the one
+// the instance runs in. The check is the tenant guard only: what the person may
+// then do (approve, add an assignee, mark a copy read) is still decided by the
+// operation, and administrative operations never pass a userID. An empty userID
+// never matches anyone, so a caller of another tenant is denied.
+func AllowsInstanceAccess(
+	ctx context.Context,
+	db orm.DB,
+	caller approval.CallerContext,
+	instanceID, instanceTenantID, userID string,
+) (bool, error) {
+	if caller.Allows(instanceTenantID) {
 		return true, nil
 	}
 
+	if userID == "" {
+		return false, nil
+	}
+
+	routed, err := isRoutedTo(ctx, db, instanceID, userID)
+	if err != nil {
+		return false, err
+	}
+
+	return caller.AllowsParticipant(instanceTenantID, routed), nil
+}
+
+// isRoutedTo reports whether the instance's work was routed to userID: they are
+// the assignee of one of its tasks or the recipient of one of its CC records.
+// Narrower than IsInstanceParticipant by the applicant and the delegator, who
+// act in the instance's tenant or through the delegate's task.
+func isRoutedTo(ctx context.Context, db orm.DB, instanceID, userID string) (bool, error) {
 	hasTask, err := db.NewSelect().
 		Model((*approval.Task)(nil)).
 		Where(func(cb orm.ConditionBuilder) {
 			cb.Equals("instance_id", instanceID).
-				Group(func(cb orm.ConditionBuilder) {
-					cb.Equals("assignee_id", userID).
-						OrEquals("delegator_id", userID)
-				})
+				Equals("assignee_id", userID)
 		}).
 		Exists(ctx)
 	if err != nil {
-		return false, fmt.Errorf("check task participation: %w", err)
+		return false, fmt.Errorf("check task routing: %w", err)
 	}
 
-	return hasTask, nil
+	if hasTask {
+		return true, nil
+	}
+
+	hasCC, err := db.NewSelect().
+		Model((*approval.CCRecord)(nil)).
+		Where(func(cb orm.ConditionBuilder) {
+			cb.Equals("instance_id", instanceID).
+				Equals("cc_user_id", userID)
+		}).
+		Exists(ctx)
+	if err != nil {
+		return false, fmt.Errorf("check cc routing: %w", err)
+	}
+
+	return hasCC, nil
 }
 
 // IsUrgeAuthorized reports whether userID may dispatch an urge for tasks
@@ -766,7 +788,9 @@ func isDecisionParticipant(ctx context.Context, db orm.DB, instanceID, userID st
 // nodes back is as entitled to ask why the instance is stuck as the applicant
 // is, and the per-(task, urger) cooldown is what bounds the volume.
 func (*TaskService) IsUrgeAuthorized(ctx context.Context, db orm.DB, instanceID, userID string) (bool, error) {
-	return isDecisionParticipant(ctx, db, instanceID, userID)
+	p, err := new(participationReader).Participation(ctx, db, approval.ParticipationInput{InstanceID: instanceID, UserID: userID, Caller: approval.SystemCaller})
+
+	return p.Has(approval.ParticipantApplicant) || p.Has(approval.ParticipantAssignee) || p.Has(approval.ParticipantDelegator), err
 }
 
 // IsInstanceParticipant checks whether the user is related to the instance as
@@ -785,23 +809,9 @@ func (*TaskService) IsUrgeAuthorized(ctx context.Context, db orm.DB, instanceID,
 // of this participant set — otherwise the new viewer reaches the detail and
 // finds every form field stripped.
 func (*TaskService) IsInstanceParticipant(ctx context.Context, db orm.DB, instanceID, userID string) (bool, error) {
-	ok, err := isDecisionParticipant(ctx, db, instanceID, userID)
-	if err != nil || ok {
-		return ok, err
-	}
+	p, err := new(participationReader).Participation(ctx, db, approval.ParticipationInput{InstanceID: instanceID, UserID: userID, Caller: approval.SystemCaller})
 
-	hasCC, err := db.NewSelect().
-		Model((*approval.CCRecord)(nil)).
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("instance_id", instanceID).
-				Equals("cc_user_id", userID)
-		}).
-		Exists(ctx)
-	if err != nil {
-		return false, fmt.Errorf("check cc participation: %w", err)
-	}
-
-	return hasCC, nil
+	return p.IsParticipant(), err
 }
 
 // CanRemoveAssigneeTask determines whether removing a task can still drive the
@@ -844,24 +854,41 @@ func (*TaskService) CanRemoveAssigneeTask(ctx context.Context, db orm.DB, eng *e
 	return evalResult != approval.PassRulePending, nil
 }
 
-// PrepareOperation loads task context and merges editable form data.
-// Callers that require opinion validation should invoke ValidateOpinion separately.
-func (s *TaskService) PrepareOperation(ctx context.Context, db orm.DB, taskID string, operator approval.UserInfo, caller approval.CallerContext, formData map[string]any) (*TaskContext, error) {
-	tc, err := s.LoadTaskContextForNodeOperation(ctx, db, taskID, TaskContextLoadOptions{
-		OperatorID:              operator.ID,
-		RequireOperatorAssignee: true,
-		RequireTaskPending:      true,
-		RequireCurrentNode:      true,
-		Caller:                  caller,
-	})
+// PrepareDecision locks the instance and task, checks the operator, and applies
+// the human decision to the business record and its approval snapshot.
+func (s *TaskService) PrepareDecision(
+	ctx context.Context,
+	db orm.DB,
+	taskID string,
+	caller approval.CallerContext,
+	action *approval.TaskActionContext,
+	validation *ValidationService,
+	check func(*approval.TaskActionContext) error,
+) (*TaskContext, error) {
+	tc, err := s.LoadTaskContextForNodeOperation(ctx, db, taskID, decisionOptions(action.Operator.ID, caller))
 	if err != nil {
 		return nil, err
 	}
 
-	// A permission-less node exposes nothing for editing and demands no required
-	// value, so both the editable-subset validation and the approve-side required
-	// check are no-ops — skip the form_fields load entirely (tc.FormFields stays nil).
-	if len(tc.Node.FieldPermissions) > 0 {
+	action.Instance, action.Task, action.Node = tc.Instance, tc.Task, tc.Node
+
+	action.FieldPermissions = tc.Node.FieldPermissions
+	if action.Action == approval.ActionApprove && tc.Node.Kind == approval.NodeHandle {
+		action.Action = approval.ActionHandle
+	}
+
+	if err := validation.ValidateOpinion(tc.Node, action.Opinion); err != nil {
+		return nil, err
+	}
+
+	if check != nil {
+		if err := check(action); err != nil {
+			return nil, err
+		}
+	}
+	// Business snapshots always use the frozen catalog. Form-only decisions
+	// need it when their node grants field permissions.
+	if tc.Instance.BusinessKind != nil || len(tc.Node.FieldPermissions) > 0 {
 		// Load the version's parsed form fields so submitted edits validate against
 		// them, and expose them on the context so the approve/handle
 		// required-permission check reuses the same field list without a second query.
@@ -879,14 +906,6 @@ func (s *TaskService) PrepareOperation(ctx context.Context, db orm.DB, taskID st
 		tc.FormFields = version.FormFields
 	}
 
-	// Validate the submitted editable subset against the schema before merging,
-	// so a malformed approver edit is rejected instead of persisted. Emptiness is
-	// deferred to the approve/handle required-permission check, not treated as a
-	// value error here.
-	if err := validateEditableFormData(tc.FormFields, formData, tc.Node.FieldPermissions); err != nil {
-		return nil, err
-	}
-
 	// Capture the pre-merge size so the cap is enforced on the growth this
 	// action introduces, not on the standing payload. An instance whose stored
 	// form data already exceeds the cap (created before the cap existed, or
@@ -897,7 +916,41 @@ func (s *TaskService) PrepareOperation(ctx context.Context, db orm.DB, taskID st
 		return nil, err
 	}
 
-	MergeFormData(tc.Instance, formData, tc.Node.FieldPermissions)
+	var hasSnapshot bool
+	if tc.Instance.BusinessKind != nil {
+		h, err := s.business.Require(*tc.Instance.BusinessKind)
+		if err != nil {
+			return nil, err
+		}
+
+		outcome, err := h.OnTaskAction(ctx, db, action)
+		if err != nil {
+			return nil, fmt.Errorf("business task action %s: %w", action.Action, err)
+		}
+
+		if outcome != nil && outcome.FormData != nil {
+			snapshot := NormalizeFormData(tc.FormFields, business.Snapshot(tc.FormFields, outcome.FormData))
+			if err := validation.validateFormValues(ctx, tc.FormFields, nil, snapshot); err != nil {
+				return nil, err
+			}
+
+			tc.Instance.FormData = snapshot
+			hasSnapshot = true
+		}
+	} else {
+		if err := validateEditableFormData(tc.FormFields, action.FormData, tc.Node.FieldPermissions); err != nil {
+			return nil, err
+		}
+
+		if err := validateCodeSetValues(ctx, s.codeSets, tc.FormFields, FilterEditableFormData(action.FormData, tc.Node.FieldPermissions)); err != nil {
+			return nil, err
+		}
+
+		hasSnapshot = MergeFormData(tc.Instance, action.FormData, tc.Node.FieldPermissions)
+		if hasSnapshot {
+			tc.Instance.FormData = NormalizeFormData(tc.FormFields, tc.Instance.FormData)
+		}
+	}
 
 	afterSize, err := encodedFormDataSize(tc.Instance.FormData)
 	if err != nil {
@@ -910,6 +963,22 @@ func (s *TaskService) PrepareOperation(ctx context.Context, db orm.DB, taskID st
 	// start / resubmit, where the applicant owns the whole payload.
 	if afterSize > s.formDataMaxBytes && afterSize > beforeSize {
 		return nil, approval.ErrFormDataTooLarge
+	}
+
+	if action.Action == approval.ActionApprove || action.Action == approval.ActionHandle {
+		if err := validation.ValidateRequiredPermissionFields(tc.FormFields, tc.Node.FieldPermissions, tc.Instance.FormData); err != nil {
+			return nil, err
+		}
+	}
+
+	if hasSnapshot {
+		if err := persistDecisionSnapshot(ctx, db, tc.Instance); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.PublishDrafts(ctx, db, tc.Instance, &tc.Task.ID, action.Operator); err != nil {
+		return nil, err
 	}
 
 	return tc, nil
@@ -983,7 +1052,11 @@ func (*TaskService) loadContext(ctx context.Context, db orm.DB, taskID string, o
 		Select("instance_id").
 		WherePK().
 		Scan(ctx); err != nil {
-		return nil, approval.ErrTaskNotFound
+		if result.IsRecordNotFound(err) {
+			return nil, approval.ErrTaskNotFound
+		}
+
+		return nil, fmt.Errorf("locate task: %w", err)
 	}
 
 	var instance approval.Instance
@@ -995,39 +1068,50 @@ func (*TaskService) loadContext(ctx context.Context, db orm.DB, taskID string, o
 		WherePK().
 		ForUpdate().
 		Scan(ctx); err != nil {
-		return nil, approval.ErrInstanceNotFound
+		if result.IsRecordNotFound(err) {
+			return nil, approval.ErrInstanceNotFound
+		}
+
+		return nil, fmt.Errorf("lock task instance: %w", err)
 	}
 
 	// Tenant guard: cross-tenant callers see a uniform "task not found" so
 	// they can't probe entity existence across tenants. System / super-admin
-	// callers fall through (see approval.CallerContext.Allows).
-	if !options.Caller.Allows(instance.TenantID) {
+	// callers fall through (see approval.CallerContext.Allows), and so does a
+	// person the instance's work was routed to when the operation names its
+	// operator (see AllowsInstanceAccess).
+	allowed, err := AllowsInstanceAccess(ctx, db, options.Caller, instance.ID, instance.TenantID, options.OperatorID)
+	if err != nil {
+		return nil, err
+	}
+
+	if !allowed {
 		return nil, approval.ErrTaskNotFound
 	}
+
+	return lockTaskContext(ctx, db, &instance, taskID, options)
+}
+
+// lockTaskContext completes the task and node lookup once the caller has locked
+// the instance and authorized access to it.
+func lockTaskContext(ctx context.Context, db orm.DB, instance *approval.Instance, taskID string, options TaskContextLoadOptions) (*TaskContext, error) {
+	task := approval.Task{ID: taskID}
 
 	// Lock task after instance to keep a consistent lock order across command handlers.
 	if err := db.NewSelect().
 		Model(&task).
-		WherePK().
+		Where(func(cb orm.ConditionBuilder) { cb.PKEquals(taskID).Equals("instance_id", instance.ID) }).
 		ForUpdate().
 		Scan(ctx); err != nil {
-		return nil, approval.ErrTaskNotFound
+		if result.IsRecordNotFound(err) {
+			return nil, approval.ErrTaskNotFound
+		}
+
+		return nil, fmt.Errorf("lock task: %w", err)
 	}
 
-	if instance.Status != approval.InstanceRunning {
-		return nil, approval.ErrInstanceCompleted
-	}
-
-	if options.RequireOperatorAssignee && task.AssigneeID != options.OperatorID {
-		return nil, approval.ErrNotAssignee
-	}
-
-	if options.RequireTaskPending && task.Status != approval.TaskPending {
-		return nil, approval.ErrTaskNotPending
-	}
-
-	if options.RequireCurrentNode && (instance.CurrentNodeID == nil || *instance.CurrentNodeID != task.NodeID) {
-		return nil, approval.ErrTaskNotPending
+	if err := validateTaskState(instance, &task, options); err != nil {
+		return nil, err
 	}
 
 	var node approval.FlowNode
@@ -1041,5 +1125,21 @@ func (*TaskService) loadContext(ctx context.Context, db orm.DB, taskID string, o
 		return nil, fmt.Errorf("load node: %w", err)
 	}
 
-	return &TaskContext{Instance: &instance, Task: &task, Node: &node}, nil
+	return &TaskContext{Instance: instance, Task: &task, Node: &node}, nil
+}
+
+// ReplaceTaskActor writes the new owner and seat attribution together, preserving the task's deadline.
+func ReplaceTaskActor(ctx context.Context, db orm.DB, task *approval.Task, actor approval.ResolvedAssignee) error {
+	engine.AssignTask(task, actor)
+
+	task.ReadAt = nil
+	if _, err := db.NewUpdate().
+		Model(task).
+		Select("assignee_id", "assignee_name", "assignee_department_id", "assignee_department_name", "delegator_id", "delegator_name", "delegator_department_id", "delegator_department_name", "predecessor_id", "predecessor_name", "predecessor_department_id", "predecessor_department_name", "handover_reason", "read_at").
+		WherePK().
+		Exec(ctx); err != nil {
+		return fmt.Errorf("replace task actor: %w", err)
+	}
+
+	return nil
 }

@@ -86,6 +86,33 @@ func TestValidateNodeConfig(t *testing.T) {
 		})
 	})
 
+	t.Run("TimeoutToAdmins", func(t *testing.T) {
+		t.Run("RejectsLiveEscalationWithoutAdmins", func(t *testing.T) {
+			data := &approval.ApprovalNodeData{TimeoutHours: 24, TimeoutAction: approval.TimeoutActionTransferAdmin}
+
+			assert.ErrorIs(t, NewFlowDefinitionService().validateNodeConfig("n1", data), errTimeoutAdminUsersRequired,
+				"Escalating to node admins nobody named could only ever degrade to a notice")
+		})
+
+		t.Run("AcceptsEscalationWithAdmins", func(t *testing.T) {
+			data := &approval.ApprovalNodeData{
+				TimeoutHours:  24,
+				TimeoutAction: approval.TimeoutActionTransferAdmin,
+				AdminUserIDs:  []string{"admin-1"},
+			}
+
+			assert.NoError(t, NewFlowDefinitionService().validateNodeConfig("n1", data),
+				"Named node admins make the escalation executable")
+		})
+
+		t.Run("IgnoresInertActionWithoutDeadline", func(t *testing.T) {
+			data := &approval.HandleNodeData{TimeoutAction: approval.TimeoutActionTransferAdmin}
+
+			assert.NoError(t, NewFlowDefinitionService().validateNodeConfig("n1", data),
+				"A node without a deadline never times out, so the action needs nothing")
+		})
+	})
+
 	t.Run("SameApplicantAction", func(t *testing.T) {
 		for _, action := range []approval.SameApplicantAction{
 			approval.SameApplicantAutoPass,
@@ -317,7 +344,7 @@ func TestValidateNodeConfig(t *testing.T) {
 
 		t.Run("AcceptsUnknownKindStructurally", func(t *testing.T) {
 			// Kind registration is a service-level concern checked by
-			// ValidateConditionAggregates against the boot-registered set — a
+			// ValidateConditionFields against the boot-registered set — a
 			// closed gate here would break host-supplied aggregates.
 			cond := approval.Condition{Kind: approval.ConditionField, Subject: "items", Aggregate: "median", Column: "qty", Operator: approval.OperatorGreater, Value: 1}
 			assert.NoError(t, NewFlowDefinitionService().validateNodeConfig("n1", aggBranches(cond)),
@@ -368,20 +395,31 @@ func TestValidateNodeConfig(t *testing.T) {
 				"Handle nodes must not be able to reject the whole instance via timeout action")
 		})
 
+		t.Run("RejectsAutoRejectWithoutHandler", func(t *testing.T) {
+			data := &approval.HandleNodeData{
+				EmptyAssigneeAction: approval.EmptyAssigneeAutoReject,
+			}
+
+			assert.ErrorIs(t, NewFlowDefinitionService().validateNodeConfig("n1", data), errHandleEmptyAutoReject,
+				"Handle nodes must not be able to reject the whole instance for want of a handler")
+		})
+
 		t.Run("AcceptsAutoPass", func(t *testing.T) {
 			data := &approval.HandleNodeData{
-				ExecutionType: approval.ExecutionAutoPass,
-				TimeoutAction: approval.TimeoutActionAutoPass,
+				ExecutionType:       approval.ExecutionAutoPass,
+				TimeoutAction:       approval.TimeoutActionAutoPass,
+				EmptyAssigneeAction: approval.EmptyAssigneeAutoPass,
 			}
 
 			assert.NoError(t, NewFlowDefinitionService().validateNodeConfig("n1", data),
-				"Auto-pass execution and timeout remain valid for handle nodes")
+				"The auto-pass options remain valid for handle nodes")
 		})
 
 		t.Run("ApprovalNodeKeepsAutoReject", func(t *testing.T) {
 			data := &approval.ApprovalNodeData{
-				ExecutionType: approval.ExecutionAutoReject,
-				TimeoutAction: approval.TimeoutActionAutoReject,
+				ExecutionType:       approval.ExecutionAutoReject,
+				TimeoutAction:       approval.TimeoutActionAutoReject,
+				EmptyAssigneeAction: approval.EmptyAssigneeAutoReject,
 			}
 
 			assert.NoError(t, NewFlowDefinitionService().validateNodeConfig("n1", data),

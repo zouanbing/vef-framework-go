@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS apv_flow (
     created_by VARCHAR(32) NOT NULL DEFAULT 'system',
     updated_by VARCHAR(32) NOT NULL DEFAULT 'system',
     tenant_id VARCHAR(32) NOT NULL,
+    is_shared BOOLEAN NOT NULL DEFAULT 0,
     category_id VARCHAR(32) NOT NULL,
     code VARCHAR(64) NOT NULL,
     name VARCHAR(128) NOT NULL,
@@ -48,12 +49,14 @@ CREATE TABLE IF NOT EXISTS apv_flow (
     description VARCHAR(512),
     labels TEXT,
     -- Data binding
-    binding_mode VARCHAR(16) NOT NULL DEFAULT 'standalone',
-    business_binding TEXT,
+    business_kind VARCHAR(64),
+    void_policy VARCHAR(16) NOT NULL DEFAULT 'disabled',
+    void_flow_code VARCHAR(64),
     -- Permission config
     admin_user_ids TEXT NOT NULL DEFAULT '[]',
     is_all_initiation_allowed BOOLEAN NOT NULL DEFAULT 1,
     -- Other
+    initiation_window TEXT,
     instance_title_template VARCHAR(256) NOT NULL DEFAULT '{{.flowName}}-{{.instanceNo}}',
     is_active BOOLEAN NOT NULL DEFAULT 0,
     current_version INTEGER NOT NULL DEFAULT 0,
@@ -89,14 +92,15 @@ CREATE TABLE IF NOT EXISTS apv_flow_version (
     status VARCHAR(16) NOT NULL DEFAULT 'draft',
     description VARCHAR(256),
     -- Design data
-    storage_mode VARCHAR(8) NOT NULL DEFAULT 'json',
     flow_schema TEXT,
     form_schema TEXT,
     form_fields TEXT,
     -- Publish info
     published_at TIMESTAMP,
     published_by VARCHAR(32),
+    business_kind VARCHAR(64),
     business_binding TEXT,
+    form_migration TEXT,
     CONSTRAINT uk_apv_flow_version__flow_id_version UNIQUE (flow_id, version),
     CONSTRAINT fk_apv_flow_version__flow_id FOREIGN KEY (flow_id) REFERENCES apv_flow(id) ON DELETE RESTRICT ON UPDATE CASCADE
 );
@@ -231,6 +235,7 @@ CREATE TABLE IF NOT EXISTS apv_instance (
     current_node_id VARCHAR(32),
     finished_at TIMESTAMP,
     -- Business association
+    business_kind VARCHAR(64),
     business_ref VARCHAR(512),
     -- Form data
     form_data TEXT,
@@ -250,6 +255,19 @@ CREATE INDEX IF NOT EXISTS idx_apv_instance__tenant_id_applicant_id_status ON ap
 CREATE INDEX IF NOT EXISTS idx_apv_instance__flow_id_status_created_at ON apv_instance(flow_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_apv_instance__applicant_id_status_created_at ON apv_instance(applicant_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_apv_instance__current_node_id ON apv_instance(current_node_id);
+
+-- Tenant-scoped reservation. The instance is linked before the transaction commits.
+CREATE TABLE IF NOT EXISTS apv_submission_key (
+    tenant_id VARCHAR(32) NOT NULL,
+    idempotency_key VARCHAR(128) NOT NULL,
+    operation VARCHAR(16) NOT NULL,
+    fingerprint CHAR(64) NOT NULL,
+    instance_id VARCHAR(32),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, idempotency_key),
+    FOREIGN KEY (instance_id) REFERENCES apv_instance(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_apv_submission_key__instance_id ON apv_submission_key (instance_id);
 
 -- Durable desired state for one business-table target
 CREATE TABLE IF NOT EXISTS apv_business_projection (
@@ -322,6 +340,11 @@ CREATE TABLE IF NOT EXISTS apv_task (
     delegator_name VARCHAR(128),
     delegator_department_id VARCHAR(32),
     delegator_department_name VARCHAR(128),
+    predecessor_id VARCHAR(32),
+    predecessor_name VARCHAR(128),
+    predecessor_department_id VARCHAR(32),
+    predecessor_department_name VARCHAR(128),
+    handover_reason VARCHAR(64),
     sort_order INTEGER NOT NULL DEFAULT 0,
     -- Task status
     status VARCHAR(16) NOT NULL DEFAULT 'pending',
@@ -489,36 +512,83 @@ CREATE INDEX IF NOT EXISTS idx_apv_urge_record__task_id_urger_id_created_at ON a
 CREATE INDEX IF NOT EXISTS idx_apv_urge_record__instance_id ON apv_urge_record(instance_id);
 
 --------------------------------------------------------------------------------
--- Table-Storage Metadata (StorageTable mode)
+-- Table-Storage State (StorageTable mode)
 --------------------------------------------------------------------------------
 
--- Form table: one physical form table per published version
-CREATE TABLE IF NOT EXISTS apv_form_table (
-    id VARCHAR(32) CONSTRAINT pk_apv_form_table PRIMARY KEY,
+-- Form storage: a flow's projection table name and the version its tables mirror
+CREATE TABLE IF NOT EXISTS apv_form_storage (
+    id VARCHAR(32) CONSTRAINT pk_apv_form_storage PRIMARY KEY,
     created_at TIMESTAMP NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TIMESTAMP NOT NULL DEFAULT (datetime('now', 'localtime')),
     created_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    updated_by VARCHAR(32) NOT NULL DEFAULT 'system',
     flow_id VARCHAR(32) NOT NULL,
-    version_id VARCHAR(32) NOT NULL,
-    physical_table_name VARCHAR(64) NOT NULL,
-    -- Detail-table field this child table projects; '' = the main table
-    source_field_key VARCHAR(64) NOT NULL DEFAULT '',
-    CONSTRAINT fk_apv_form_table__version_id FOREIGN KEY (version_id) REFERENCES apv_flow_version(id) ON DELETE CASCADE ON UPDATE CASCADE
+    table_name VARCHAR(32) NOT NULL,
+    -- Version whose structure the tables mirror; NULL = no table exists
+    version_id VARCHAR(32),
+    -- Revision of the rules the tables were derived by
+    layout_revision INTEGER NOT NULL DEFAULT 1,
+    -- Structure already mirrors version_id, existing rows not all reprojected yet
+    is_stale BOOLEAN NOT NULL DEFAULT 0,
+    CONSTRAINT uk_apv_form_storage__flow_id UNIQUE (flow_id),
+    CONSTRAINT uk_apv_form_storage__table_name UNIQUE (table_name),
+    CONSTRAINT fk_apv_form_storage__flow_id FOREIGN KEY (flow_id) REFERENCES apv_flow(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT fk_apv_form_storage__version_id FOREIGN KEY (version_id) REFERENCES apv_flow_version(id) ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS uk_apv_form_table__version_id_source_field_key ON apv_form_table(version_id, source_field_key);
-
--- Form table column: column definitions projected from the form schema
-CREATE TABLE IF NOT EXISTS apv_form_table_column (
-    id VARCHAR(32) CONSTRAINT pk_apv_form_table_column PRIMARY KEY,
+-- Annotations and applicant responses
+CREATE TABLE IF NOT EXISTS apv_annotation (
+    id VARCHAR(32) CONSTRAINT pk_apv_annotation PRIMARY KEY,
     created_at TIMESTAMP NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TIMESTAMP NOT NULL DEFAULT (datetime('now', 'localtime')),
     created_by VARCHAR(32) NOT NULL DEFAULT 'system',
-    form_table_id VARCHAR(32) NOT NULL,
-    column_name VARCHAR(64) NOT NULL,
-    column_type VARCHAR(32) NOT NULL,
-    is_nullable BOOLEAN NOT NULL DEFAULT 1,
-    source_field_key VARCHAR(64),
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    CONSTRAINT fk_apv_form_table_column__form_table_id FOREIGN KEY (form_table_id) REFERENCES apv_form_table(id) ON DELETE CASCADE ON UPDATE CASCADE
+    updated_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    tenant_id VARCHAR(32) NOT NULL,
+    instance_id VARCHAR(32) NOT NULL,
+    node_id VARCHAR(32) NOT NULL,
+    visit_id VARCHAR(32),
+    task_id VARCHAR(32),
+    author_id VARCHAR(32) NOT NULL,
+    author_name VARCHAR(128) NOT NULL,
+    author_department_id VARCHAR(32),
+    author_department_name VARCHAR(128),
+    status VARCHAR(16) NOT NULL,
+    anchor TEXT,
+    content TEXT NOT NULL,
+    audience TEXT NOT NULL,
+    parent_id VARCHAR(32),
+    resolution VARCHAR(16),
+    published_at TIMESTAMP,
+    CONSTRAINT fk_apv_annotation__instance_id FOREIGN KEY (instance_id) REFERENCES apv_instance(id) ON DELETE CASCADE ON UPDATE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_apv_form_table_column__form_table_id ON apv_form_table_column(form_table_id);
+CREATE INDEX IF NOT EXISTS idx_apv_annotation__instance_id_status ON apv_annotation(instance_id, status);
+CREATE INDEX IF NOT EXISTS idx_apv_annotation__task_id ON apv_annotation(task_id);
+CREATE INDEX IF NOT EXISTS idx_apv_annotation__parent_id ON apv_annotation(parent_id);
+
+CREATE TABLE IF NOT EXISTS apv_void_record (
+    id VARCHAR(32) CONSTRAINT pk_apv_void_record PRIMARY KEY,
+    created_at TIMESTAMP NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TIMESTAMP NOT NULL DEFAULT (datetime('now', 'localtime')),
+    created_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    updated_by VARCHAR(32) NOT NULL DEFAULT 'system',
+    tenant_id VARCHAR(32) NOT NULL,
+    instance_id VARCHAR(32) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    request_instance_id VARCHAR(32),
+    operator_id VARCHAR(32) NOT NULL,
+    operator_name VARCHAR(128) NOT NULL,
+    operator_department_id VARCHAR(32),
+    operator_department_name VARCHAR(128),
+    reason VARCHAR(2000) NOT NULL,
+    attachments TEXT,
+    options TEXT,
+    reversals TEXT NOT NULL,
+    follow_ups TEXT NOT NULL,
+    voided_at DATETIME,
+    CONSTRAINT fk_apv_void_record__instance_id FOREIGN KEY (instance_id) REFERENCES apv_instance(id) ON DELETE CASCADE ON UPDATE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_apv_void_record__instance_id_status ON apv_void_record(instance_id, status);
+CREATE INDEX IF NOT EXISTS idx_apv_void_record__request_instance_id ON apv_void_record(request_instance_id);
+CREATE INDEX IF NOT EXISTS idx_apv_void_record__tenant_id_status ON apv_void_record(tenant_id, status);

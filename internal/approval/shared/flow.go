@@ -11,6 +11,8 @@ type FlowGraph struct {
 	Version *approval.FlowVersion `json:"version"`
 	Nodes   []approval.FlowNode   `json:"nodes"`
 	Edges   []approval.FlowEdge   `json:"edges"`
+	// FormStorage is the flow's table storage; nil when the flow has none.
+	FormStorage *approval.FormStorage `json:"formStorage,omitempty"`
 }
 
 // FlowVersionSummary is the version-list projection of a FlowVersion:
@@ -24,7 +26,6 @@ type FlowVersionSummary struct {
 	Version     int                    `json:"version"`
 	Status      approval.VersionStatus `json:"status"`
 	Description *string                `json:"description,omitempty"`
-	StorageMode approval.StorageMode   `json:"storageMode"`
 	PublishedAt *timex.DateTime        `json:"publishedAt,omitempty"`
 	PublishedBy *string                `json:"publishedBy,omitempty"`
 	CreatedAt   timex.DateTime         `json:"createdAt"`

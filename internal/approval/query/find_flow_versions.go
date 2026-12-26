@@ -15,9 +15,7 @@ import (
 type FindFlowVersionsQuery struct {
 	cqrs.BaseQuery
 
-	FlowID   string
-	TenantID *string
-	Caller   approval.CallerContext
+	FlowID string
 }
 
 // FindFlowVersionsHandler handles the FindFlowVersionsQuery.
@@ -33,25 +31,13 @@ func NewFindFlowVersionsHandler(db orm.DB) *FindFlowVersionsHandler {
 func (h *FindFlowVersionsHandler) Handle(ctx context.Context, query FindFlowVersionsQuery) ([]shared.FlowVersionSummary, error) {
 	db := contextx.DB(ctx, h.db)
 
-	// Authorize before disclosing any data. An empty slice (rather than an
-	// error) for a missing or out-of-tenant flow keeps the response uniform so
-	// callers cannot distinguish "does not exist" from "exists in another tenant".
-	ok, err := authorizeFlowDisclosure(ctx, db, query.FlowID, query.TenantID, query.Caller)
-	if err != nil {
-		return nil, err
-	}
-
-	if !ok {
-		return []shared.FlowVersionSummary{}, nil
-	}
-
 	// The version list renders metadata only, so the definition payloads
 	// (flow_schema / form_schema / form_fields) are never loaded — they grow
 	// with the form and would be fetched once per version.
 	var versions []approval.FlowVersion
 	if err := db.NewSelect().
 		Model(&versions).
-		Select("id", "flow_id", "version", "status", "description", "storage_mode",
+		Select("id", "flow_id", "version", "status", "description",
 			"published_at", "published_by", "created_at", "created_by").
 		Where(func(cb orm.ConditionBuilder) {
 			cb.Equals("flow_id", query.FlowID)
@@ -69,7 +55,6 @@ func (h *FindFlowVersionsHandler) Handle(ctx context.Context, query FindFlowVers
 			Version:     version.Version,
 			Status:      version.Status,
 			Description: version.Description,
-			StorageMode: version.StorageMode,
 			PublishedAt: version.PublishedAt,
 			PublishedBy: version.PublishedBy,
 			CreatedAt:   version.CreatedAt,

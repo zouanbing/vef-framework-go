@@ -3,6 +3,7 @@ package approval
 import (
 	"encoding/json"
 
+	"github.com/coldsmirk/vef-framework-go/calendar"
 	"github.com/coldsmirk/vef-framework-go/config"
 	"github.com/coldsmirk/vef-framework-go/decimal"
 	"github.com/coldsmirk/vef-framework-go/orm"
@@ -29,7 +30,15 @@ type Flow struct {
 	orm.BaseModel `bun:"table:apv_flow,alias:af"`
 	orm.FullAuditedModel
 
-	TenantID    string  `json:"tenantId" bun:"tenant_id"`
+	// TenantID is the tenant that owns and manages the definition. It never
+	// changes after creation.
+	TenantID string `json:"tenantId" bun:"tenant_id"`
+	// IsShared offers the flow to every tenant beside its own flows: any
+	// tenant starts it like one of its own, and a flow of that tenant with the
+	// same Code takes its place there. A shared flow's Code is unique among the
+	// shared flows of every tenant, so a code names one flow per tenant. It is
+	// fixed at creation.
+	IsShared    bool    `json:"isShared" bun:"is_shared"`
 	CategoryID  string  `json:"categoryId" bun:"category_id"`
 	Code        string  `json:"code" bun:"code"`
 	Name        string  `json:"name" bun:"name"`
@@ -40,14 +49,21 @@ type Flow struct {
 	// equality filtering in the flow list queries; it never interprets values.
 	// Keys are restricted at save time to a JSON-path-safe charset — see
 	// validateFlowLabels.
-	Labels                 map[string]string      `json:"labels,omitempty" bun:"labels,type:jsonb,nullzero"`
-	BindingMode            BindingMode            `json:"bindingMode" bun:"binding_mode"`
-	BusinessBinding        *BusinessBindingConfig `json:"businessBinding,omitempty" bun:"business_binding,type:jsonb,nullzero"`
-	AdminUserIDs           []string               `json:"adminUserIds" bun:"admin_user_ids,type:jsonb"`
-	IsAllInitiationAllowed bool                   `json:"isAllInitiationAllowed" bun:"is_all_initiation_allowed"`
-	InstanceTitleTemplate  string                 `json:"instanceTitleTemplate" bun:"instance_title_template"`
-	IsActive               bool                   `json:"isActive" bun:"is_active"`
-	CurrentVersion         int                    `json:"currentVersion" bun:"current_version"`
+	Labels                 map[string]string    `json:"labels,omitempty" bun:"labels,type:jsonb,nullzero"`
+	AdminUserIDs           []string             `json:"adminUserIds" bun:"admin_user_ids,type:jsonb"`
+	IsAllInitiationAllowed bool                 `json:"isAllInitiationAllowed" bun:"is_all_initiation_allowed"`
+	InstanceTitleTemplate  string               `json:"instanceTitleTemplate" bun:"instance_title_template"`
+	IsActive               bool                 `json:"isActive" bun:"is_active"`
+	CurrentVersion         int                  `json:"currentVersion" bun:"current_version"`
+	InitiationWindow       *calendar.WindowRule `json:"initiationWindow,omitempty" bun:"initiation_window,type:jsonb,nullzero"`
+	// BusinessKind is the kind the flow serves, nil for a form flow. Once set it
+	// never changes: it is chosen at creation, or assigned once to a flow without
+	// one (approval/flow.assign_business_kind). A single-flow kind's flow takes the
+	// kind's code, and the kind's descriptor — not the flow — declares its
+	// business binding.
+	BusinessKind *BusinessKind `json:"businessKind,omitempty" bun:"business_kind,nullzero"`
+	VoidPolicy   VoidPolicy    `json:"voidPolicy" bun:"void_policy,notnull,default:'disabled'"`
+	VoidFlowCode *string       `json:"voidFlowCode,omitempty" bun:"void_flow_code,nullzero"`
 }
 
 // FlowCategory represents a category for grouping flows.
@@ -55,6 +71,9 @@ type FlowCategory struct {
 	orm.BaseModel `bun:"table:apv_flow_category,alias:afc"`
 	orm.FullAuditedModel
 
+	// TenantID is the tenant that owns the category. A category holds only
+	// flows and child categories of its own tenant — a shared flow sits under a
+	// category of the tenant that owns it — and its tenant never changes.
 	TenantID  string         `json:"tenantId" bun:"tenant_id"`
 	Code      string         `json:"code" bun:"code"`
 	Name      string         `json:"name" bun:"name"`
@@ -75,7 +94,6 @@ type FlowVersion struct {
 	Version     int             `json:"version" bun:"version"`
 	Status      VersionStatus   `json:"status" bun:"status"`
 	Description *string         `json:"description" bun:"description,nullzero"`
-	StorageMode StorageMode     `json:"storageMode" bun:"storage_mode"`
 	FlowSchema  *FlowDefinition `json:"flowSchema" bun:"flow_schema,type:jsonb,nullzero"`
 	// FormSchema is the host-owned form designer document, stored and returned
 	// as semantically equal JSON: the jsonb column normalizes formatting and
@@ -87,45 +105,45 @@ type FlowVersion struct {
 	FormFields  []FormFieldDefinition `json:"formFields" bun:"form_fields,type:jsonb,nullzero"`
 	PublishedAt *timex.DateTime       `json:"publishedAt" bun:"published_at,nullzero"`
 	PublishedBy *string               `json:"publishedBy" bun:"published_by,nullzero"`
-	// BusinessBinding is the immutable binding snapshot captured when the
-	// version is deployed. Runtime instances never read the mutable Flow copy.
+	// BusinessBinding freezes the kind's declared binding
+	// (BusinessKindDescriptor.Binding) when the version is deployed, so a
+	// running instance keeps writing back the way it started even after the
+	// declaration changes.
 	BusinessBinding *BusinessBindingConfig `json:"businessBinding,omitempty" bun:"business_binding,type:jsonb,nullzero"`
+	BusinessKind    *BusinessKind          `json:"businessKind,omitempty" bun:"business_kind,nullzero"`
+	// FormMigration is how this version's form data derives from its base
+	// version's, captured at deploy. Nil for a version deployed while its flow
+	// had no table storage.
+	FormMigration *FormMigration `json:"formMigration,omitempty" bun:"form_migration,type:jsonb,nullzero"`
 }
 
-// FormTable records the dedicated physical table generated for a published
-// version whose StorageMode is StorageTable. It is the single source of truth
-// for what DDL the framework generated: the publish path consults it so a
-// republish never re-records a version's metadata (the DDL itself is
-// idempotent via CREATE TABLE IF NOT EXISTS), and operators can map a version
-// to its projection table through it. One row per physical table: the main
-// projection table plus one child table per detail-table field, disambiguated
-// by SourceFieldKey ((version_id, source_field_key) is unique).
-type FormTable struct {
-	orm.BaseModel `bun:"table:apv_form_table,alias:aft"`
-	orm.CreationAuditedModel
+// FormStorage turns table storage on for a flow: a flow that has one keeps its
+// form data in projection tables beside apv_instance.form_data, which stays
+// the source of truth every read path uses. The tables are the structured,
+// queryable copy for reports — apv_form_<TableName> for the main table and
+// apv_form_<TableName>__<field> for each detail-table field — and always hold
+// every instance of the flow projected into the structure of VersionID: its own
+// fields, and those of earlier versions it no longer has, whose columns stay
+// (see FormMigration.Dropped). A flow without one stores form data in
+// apv_instance.form_data alone.
+type FormStorage struct {
+	orm.BaseModel `bun:"table:apv_form_storage,alias:afst"`
+	orm.FullAuditedModel
 
-	FlowID            string `json:"flowId" bun:"flow_id"`
-	VersionID         string `json:"versionId" bun:"version_id"`
-	PhysicalTableName string `json:"physicalTableName" bun:"physical_table_name"`
-	// SourceFieldKey names the detail-table field this child table projects;
-	// empty for the version's main projection table.
-	SourceFieldKey string `json:"sourceFieldKey" bun:"source_field_key"`
-}
-
-// FormTableColumn records a single generated column of a FormTable. It mirrors
-// the physical column produced from one form field (or the built-in id /
-// instance_id / created_at columns), so the generated schema can be inspected
-// without reflecting on the database catalog.
-type FormTableColumn struct {
-	orm.BaseModel `bun:"table:apv_form_table_column,alias:aftc"`
-	orm.CreationAuditedModel
-
-	FormTableID    string  `json:"formTableId" bun:"form_table_id"`
-	ColumnName     string  `json:"columnName" bun:"column_name"`
-	ColumnType     string  `json:"columnType" bun:"column_type"`
-	IsNullable     bool    `json:"isNullable" bun:"is_nullable"`
-	SourceFieldKey *string `json:"sourceFieldKey" bun:"source_field_key,nullzero"`
-	SortOrder      int     `json:"sortOrder" bun:"sort_order"`
+	FlowID string `json:"flowId" bun:"flow_id"`
+	// TableName is the name the projection tables derive from, fixed for as
+	// long as table storage is on.
+	TableName string `json:"tableName" bun:"table_name"`
+	// VersionID is the version whose structure the tables mirror; nil until
+	// they are built, which a flow's first publish does.
+	VersionID *string `json:"versionId" bun:"version_id,nullzero"`
+	// LayoutRevision is the revision of the rules the tables were derived by.
+	// The framework keeps it, so tables an earlier release built are written
+	// as they are until the next publish or rebuild aligns them.
+	LayoutRevision int `json:"-" bun:"layout_revision"`
+	// IsStale reports that the tables already have VersionID's structure but
+	// not every existing instance has been projected into it yet.
+	IsStale bool `json:"isStale" bun:"is_stale"`
 }
 
 // FlowNode represents a node within a flow version.
@@ -222,6 +240,11 @@ type Instance struct {
 	orm.BaseModel `bun:"table:apv_instance,alias:ai"`
 	orm.FullAuditedModel
 
+	// TenantID is the tenant the instance runs in — the applicant's. It equals
+	// the flow's tenant for a flow started in the tenant that owns it; for a
+	// shared flow started elsewhere it is the starting tenant, never the
+	// flow's, so tasks, visits, projections and events belong to the tenant
+	// the work is done in.
 	TenantID string `json:"tenantId" bun:"tenant_id"`
 	FlowID   string `json:"flowId" bun:"flow_id"`
 	// FlowCode snapshots the flow's business code at instance creation, like
@@ -254,7 +277,8 @@ type Instance struct {
 	// BusinessProjectionID identifies the durable target state claimed at
 	// instance start. Every later transition writes through that state so flow
 	// edits and stale workers cannot redirect or overwrite the binding.
-	BusinessProjectionID *string `json:"businessProjectionId,omitempty" bun:"business_projection_id,nullzero"`
+	BusinessProjectionID *string       `json:"businessProjectionId,omitempty" bun:"business_projection_id,nullzero"`
+	BusinessKind         *BusinessKind `json:"businessKind,omitempty" bun:"business_kind,nullzero"`
 }
 
 // BusinessProjection stores the latest desired business-table state for one
@@ -302,27 +326,32 @@ type Task struct {
 	orm.BaseModel `bun:"table:apv_task,alias:at"`
 	orm.FullAuditedModel
 
-	TenantID                string           `json:"tenantId" bun:"tenant_id"`
-	InstanceID              string           `json:"instanceId" bun:"instance_id"`
-	NodeID                  string           `json:"nodeId" bun:"node_id"`
-	VisitID                 string           `json:"visitId" bun:"visit_id"`
-	AssigneeID              string           `json:"assigneeId" bun:"assignee_id"`
-	AssigneeName            string           `json:"assigneeName" bun:"assignee_name"`
-	AssigneeDepartmentID    *string          `json:"assigneeDepartmentId" bun:"assignee_department_id,nullzero"`
-	AssigneeDepartmentName  *string          `json:"assigneeDepartmentName" bun:"assignee_department_name,nullzero"`
-	DelegatorID             *string          `json:"delegatorId" bun:"delegator_id,nullzero"`
-	DelegatorName           *string          `json:"delegatorName" bun:"delegator_name,nullzero"`
-	DelegatorDepartmentID   *string          `json:"delegatorDepartmentId" bun:"delegator_department_id,nullzero"`
-	DelegatorDepartmentName *string          `json:"delegatorDepartmentName" bun:"delegator_department_name,nullzero"`
-	SortOrder               int              `json:"sortOrder" bun:"sort_order"`
-	Status                  TaskStatus       `json:"status" bun:"status"`
-	ReadAt                  *timex.DateTime  `json:"readAt" bun:"read_at,nullzero"`
-	ParentTaskID            *string          `json:"parentTaskId" bun:"parent_task_id,nullzero"`
-	AddAssigneeType         *AddAssigneeType `json:"addAssigneeType" bun:"add_assignee_type,nullzero"`
-	Deadline                *timex.DateTime  `json:"deadline" bun:"deadline,nullzero"`
-	IsTimeout               bool             `json:"isTimeout" bun:"is_timeout"`
-	IsPreWarningSent        bool             `json:"isPreWarningSent" bun:"is_pre_warning_sent"`
-	FinishedAt              *timex.DateTime  `json:"finishedAt" bun:"finished_at,nullzero"`
+	TenantID                  string           `json:"tenantId" bun:"tenant_id"`
+	InstanceID                string           `json:"instanceId" bun:"instance_id"`
+	NodeID                    string           `json:"nodeId" bun:"node_id"`
+	VisitID                   string           `json:"visitId" bun:"visit_id"`
+	AssigneeID                string           `json:"assigneeId" bun:"assignee_id"`
+	AssigneeName              string           `json:"assigneeName" bun:"assignee_name"`
+	AssigneeDepartmentID      *string          `json:"assigneeDepartmentId" bun:"assignee_department_id,nullzero"`
+	AssigneeDepartmentName    *string          `json:"assigneeDepartmentName" bun:"assignee_department_name,nullzero"`
+	DelegatorID               *string          `json:"delegatorId" bun:"delegator_id,nullzero"`
+	DelegatorName             *string          `json:"delegatorName" bun:"delegator_name,nullzero"`
+	DelegatorDepartmentID     *string          `json:"delegatorDepartmentId" bun:"delegator_department_id,nullzero"`
+	DelegatorDepartmentName   *string          `json:"delegatorDepartmentName" bun:"delegator_department_name,nullzero"`
+	SortOrder                 int              `json:"sortOrder" bun:"sort_order"`
+	Status                    TaskStatus       `json:"status" bun:"status"`
+	ReadAt                    *timex.DateTime  `json:"readAt" bun:"read_at,nullzero"`
+	ParentTaskID              *string          `json:"parentTaskId" bun:"parent_task_id,nullzero"`
+	AddAssigneeType           *AddAssigneeType `json:"addAssigneeType" bun:"add_assignee_type,nullzero"`
+	Deadline                  *timex.DateTime  `json:"deadline" bun:"deadline,nullzero"`
+	IsTimeout                 bool             `json:"isTimeout" bun:"is_timeout"`
+	IsPreWarningSent          bool             `json:"isPreWarningSent" bun:"is_pre_warning_sent"`
+	FinishedAt                *timex.DateTime  `json:"finishedAt" bun:"finished_at,nullzero"`
+	PredecessorID             *string          `json:"predecessorId" bun:"predecessor_id,nullzero"`
+	PredecessorName           *string          `json:"predecessorName" bun:"predecessor_name,nullzero"`
+	PredecessorDepartmentID   *string          `json:"predecessorDepartmentId" bun:"predecessor_department_id,nullzero"`
+	PredecessorDepartmentName *string          `json:"predecessorDepartmentName" bun:"predecessor_department_name,nullzero"`
+	HandoverReason            *string          `json:"handoverReason,omitempty" bun:"handover_reason,nullzero"`
 }
 
 // Assignee returns the task assignee as a person snapshot.
@@ -350,6 +379,26 @@ func (t *Task) Delegator() *UserInfo {
 
 	if t.DelegatorName != nil {
 		info.Name = *t.DelegatorName
+	}
+
+	return &info
+}
+
+// Predecessor returns the predecessor as a person snapshot, or nil when the
+// task did not arrive via handover.
+func (t *Task) Predecessor() *UserInfo {
+	if t.PredecessorID == nil {
+		return nil
+	}
+
+	info := UserInfo{
+		ID:             *t.PredecessorID,
+		DepartmentID:   t.PredecessorDepartmentID,
+		DepartmentName: t.PredecessorDepartmentName,
+	}
+
+	if t.PredecessorName != nil {
+		info.Name = *t.PredecessorName
 	}
 
 	return &info

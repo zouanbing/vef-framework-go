@@ -95,9 +95,9 @@ func (s *ScannerTestSuite) SetupSuite() {
 		engine.NewApprovalProcessor(nil),
 		engine.NewHandleProcessor(nil),
 		engine.NewCCProcessor(mustCCComposite()),
-	}, s.bus, nil, nil, engine.NewFlowCache(s.db, cache.NewMemory[*engine.CompiledFlow]()))
+	}, s.bus, nil, nil, engine.NewFlowCache(s.db, cache.NewMemory[*engine.CompiledFlow]()), nil)
 	taskSvc := service.NewTaskService()
-	nodeSvc := service.NewNodeService(eng, s.bus, taskSvc, nil, mustCCComposite())
+	nodeSvc := service.NewNodeService(eng, s.bus, taskSvc, nil, mustCCComposite(), nil)
 
 	cfg := new(config.ApprovalConfig)
 	cfg.ApplyDefaults()
@@ -105,7 +105,7 @@ func (s *ScannerTestSuite) SetupSuite() {
 	s.taskSvc = taskSvc
 	s.nodeSvc = nodeSvc
 	s.cfg = cfg
-	s.scanner = timeout.NewScanner(s.db, s.bus, taskSvc, nodeSvc, nil, cfg)
+	s.scanner = timeout.NewScanner(s.db, s.bus, taskSvc, nodeSvc, nil, cfg, nil)
 }
 
 func (s *ScannerTestSuite) TearDownTest() {
@@ -166,7 +166,6 @@ func (s *ScannerTestSuite) createTimeoutScenarioWithTaskStatus(
 		CategoryID:             category.ID,
 		Code:                   s.nextCode("timeout-flow"),
 		Name:                   "Timeout Flow",
-		BindingMode:            approval.BindingStandalone,
 		InstanceTitleTemplate:  "Timeout Instance",
 		IsAllInitiationAllowed: true,
 		IsActive:               true,
@@ -281,8 +280,23 @@ func (s *ScannerTestSuite) insertActiveVisit(instanceID, nodeID string) *approva
 
 func (s *ScannerTestSuite) TestAutoPassTimeoutShouldAdvanceFlow() {
 	instance, task := s.createTimeoutScenario(approval.TimeoutActionAutoPass)
+	draft := &approval.Annotation{
+		InstanceID: instance.ID,
+		TenantID:   instance.TenantID,
+		NodeID:     task.NodeID,
+		TaskID:     &task.ID,
+		VisitID:    &task.VisitID,
+		Author:     task.Assignee(),
+		Status:     approval.AnnotationDraft,
+		Audience:   approval.AnnotationAudience{Scope: approval.AudienceParticipants},
+		Content:    "Unfinished review",
+	}
+	_, err := s.db.NewInsert().Model(draft).Exec(s.ctx)
+	s.Require().NoError(err, "Should persist the task owner's draft")
 
 	s.scanner.ScanTimeouts(s.ctx)
+	s.Require().NoError(s.db.NewSelect().Model(draft).WherePK().Scan(s.ctx), "Should reload the timed-out draft")
+	s.Equal(approval.AnnotationDiscarded, draft.Status, "An automatic approval cannot publish the human draft")
 
 	var updatedTask approval.Task
 
@@ -301,6 +315,49 @@ func (s *ScannerTestSuite) TestAutoPassTimeoutShouldAdvanceFlow() {
 		"Should load updated instance after auto-pass",
 	)
 	s.Assert().Equal(approval.InstanceApproved, updatedInstance.Status, "Instance should advance to approved after timeout auto-pass")
+}
+
+// TestAutoPassTimeoutIntoNodeWithoutApprover covers the engine's decisions made
+// outside the CQRS pipeline: the detail views read their reason from the action
+// log, so it must be there although no collector buffers it.
+func (s *ScannerTestSuite) TestAutoPassTimeoutIntoNodeWithoutApprover() {
+	instance, _ := s.createTimeoutScenario(approval.TimeoutActionAutoPass)
+
+	next := &approval.FlowNode{
+		FlowVersionID:       instance.FlowVersionID,
+		Key:                 s.nextCode("approval"),
+		Kind:                approval.NodeApproval,
+		Name:                "Second Approval",
+		PassRule:            approval.PassAll,
+		EmptyAssigneeAction: approval.EmptyAssigneeAutoReject,
+	}
+	_, err := s.db.NewInsert().Model(next).Exec(s.ctx)
+	s.Require().NoError(err, "Should insert the node without an approver")
+
+	_, err = s.db.NewUpdate().Model((*approval.FlowEdge)(nil)).
+		Set("target_node_id", next.ID).
+		Set("target_node_key", next.Key).
+		Where(func(cb orm.ConditionBuilder) { cb.Equals("source_node_id", *instance.CurrentNodeID) }).
+		Exec(s.ctx)
+	s.Require().NoError(err, "Should route the timed-out node into it")
+
+	s.scanner.ScanTimeouts(s.ctx)
+
+	s.Require().NoError(s.db.NewSelect().Model(instance).WherePK().Scan(s.ctx), "Instance should reload")
+	s.Assert().Equal(approval.InstanceRejected, instance.Status, "A node without an approver should reject the instance")
+
+	var logs []approval.ActionLog
+	s.Require().NoError(s.db.NewSelect().Model(&logs).
+		Where(func(cb orm.ConditionBuilder) { cb.Equals("instance_id", instance.ID) }).
+		OrderBy("created_at", "id").
+		Scan(s.ctx), "Should load the action logs")
+	s.Require().Len(logs, 2, "Both system decisions should be logged")
+	s.Assert().Equal(approval.ActionApprove, logs[0].Action, "The timeout approval came first")
+	s.Assert().Equal(approval.ActionExecute, logs[1].Action, "The rejection followed")
+	s.Require().NotNil(logs[1].NodeID, "The rejection should name its node")
+	s.Assert().Equal(next.ID, *logs[1].NodeID, "The rejection belongs to the node without an approver")
+	s.Require().NotNil(logs[1].Opinion, "The rejection should carry its reason")
+	s.Assert().Equal("无审批人，按节点配置自动拒绝", *logs[1].Opinion, "The reason should name the missing approver")
 }
 
 func (s *ScannerTestSuite) TestAutoPassTimeoutOnHandleNodeShouldFinishAsHandled() {
@@ -370,6 +427,35 @@ func (s *ScannerTestSuite) TestAutoRejectTimeoutShouldCompleteFlowAsRejected() {
 		"Should load updated instance after auto-reject",
 	)
 	s.Assert().Equal(approval.InstanceRejected, updatedInstance.Status, "Instance should become rejected after timeout auto-reject")
+}
+
+type adminHandover map[string]approval.Handover
+
+func (m adminHandover) ResolveHandovers(context.Context, *approval.HandoverContext, []string) (map[string]approval.Handover, error) {
+	return m, nil
+}
+
+func (s *ScannerTestSuite) TestTransferAdminAfterHandover() {
+	_, task := s.createTimeoutScenarioWithTaskStatus(approval.TimeoutActionTransferAdmin, approval.TaskPending)
+	s.setNodeAdmins(task.NodeID, "admin", "retired", "already")
+	scanner := timeout.NewScanner(
+		s.db,
+		s.bus,
+		s.taskSvc,
+		s.nodeSvc,
+		nil,
+		s.cfg,
+		adminHandover{
+			"admin":   {Successor: &approval.UserInfo{ID: "replacement", Name: "New Admin"}, Reason: "Changed role"},
+			"retired": {},
+			"already": {Successor: &approval.UserInfo{ID: task.AssigneeID}},
+		},
+	)
+	scanner.ScanTimeouts(s.ctx)
+	replacement := s.taskByAssignee(task.InstanceID, "replacement")
+	s.Equal(new("admin"), replacement.PredecessorID, "Eligible administrator should keep original seat attribution")
+	s.Equal(task.VisitID, replacement.VisitID, "Replacement should stay in original visit")
+	s.Len(s.bus.CapturedByType(approval.EventTypeTaskTransferred), 1, "Departed and occupied administrator seats must be skipped")
 }
 
 func (s *ScannerTestSuite) TestTransferAdminTimeoutShouldAlignCreatedTasksWithTransferEventsAndLogs() {
@@ -918,7 +1004,7 @@ func (s *ScannerTestSuite) TestTimeoutProcessingShouldClearTheQuietSQLLogMarkFor
 	s.setNodeAdmins(task.NodeID, "admin-1")
 
 	resolver := new(QuietMarkRecordingUserResolver)
-	scanner := timeout.NewScanner(s.db, s.bus, s.taskSvc, s.nodeSvc, resolver, s.cfg)
+	scanner := timeout.NewScanner(s.db, s.bus, s.taskSvc, s.nodeSvc, resolver, s.cfg, nil)
 
 	// A marked caller must not be able to smuggle the mark into host code
 	// either, so the scan starts from an already-quiet context.

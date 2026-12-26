@@ -62,6 +62,7 @@ var (
 	errCCFormFieldRequired        = errors.New("cc kind 'form_field' requires a form field name")
 	errFallbackUsersRequired      = errors.New("empty-assignee action 'transfer_specified' requires fallbackUserIds")
 	errAdminUsersRequired         = errors.New("empty-assignee action 'transfer_admin' requires adminUserIds")
+	errTimeoutAdminUsersRequired  = errors.New("timeout action 'transfer_admin' requires adminUserIds")
 	errInvalidConditionKind       = errors.New("invalid condition kind")
 	errInvalidConditionOperator   = errors.New("invalid condition operator")
 	errConditionSubjectRequired   = errors.New("field condition requires a subject")
@@ -69,6 +70,7 @@ var (
 	errDuplicateBranchPriority    = errors.New("condition branches must have unique priorities")
 	errHandleExecutionAutoReject  = errors.New("handle nodes do not support execution type 'auto_reject'")
 	errHandleTimeoutAutoReject    = errors.New("handle nodes do not support timeout action 'auto_reject'")
+	errHandleEmptyAutoReject      = errors.New("handle nodes do not support empty-assignee action 'auto_reject'")
 	errRollbackTargetUnknown      = errors.New("rollback target key does not reference an approval or handle node in the flow")
 	errRollbackTargetSelf         = errors.New("rollback target keys must not include the node itself")
 	errInvalidAddAssigneeType     = errors.New("invalid add-assignee type")
@@ -83,6 +85,8 @@ var (
 	errAggregateSubjectNotTable   = errors.New("aggregate subject must reference a table field")
 	errAggregateColumnUnknown     = errors.New("aggregate column does not exist in the table field")
 	errAggregateColumnNotNumeric  = errors.New("aggregate column must be a number field")
+	errOperatorNotForField        = errors.New("condition operator is not valid for the field's kind and multiplicity")
+	errConditionValueNotBoolean   = errors.New("a condition on a boolean field must compare against true or false")
 )
 
 // Form-definition validation sentinels. Deploy-time guards over the form
@@ -91,18 +95,41 @@ var (
 // submits — misreported as a data error. Surface wrapped in
 // approval.ErrInvalidFormDesign.
 var (
-	errFormFieldKeyEmpty      = errors.New("form field key must not be empty")
-	errDuplicateFormFieldKey  = errors.New("duplicate form field key")
-	errInvalidFormFieldKind   = errors.New("invalid form field kind")
-	errInvalidFormPattern     = errors.New("form field validation pattern does not compile")
-	errInvalidFormLengthRange = errors.New("form field minLength must not exceed maxLength")
-	errInvalidFormValueRange  = errors.New("form field min must not exceed max")
-	errTableColumnsRequired   = errors.New("table field requires at least one column")
-	errNestedTableColumn      = errors.New("table columns must not nest another table")
-	errColumnsOnScalarField   = errors.New("only table fields may declare columns")
-
+	errFormFieldKeyEmpty             = errors.New("form field key must not be empty")
+	errDuplicateFormFieldKey         = errors.New("duplicate form field key")
+	errInvalidFormFieldKind          = errors.New("invalid form field kind")
+	errInvalidFormPattern            = errors.New("form field validation pattern does not compile")
+	errInvalidFormLengthRange        = errors.New("form field minLength must not exceed maxLength")
+	errInvalidFormValueRange         = errors.New("form field min must not exceed max")
+	errTableColumnsRequired          = errors.New("table field requires at least one column")
+	errNestedTableColumn             = errors.New("table columns must not nest another table")
+	errColumnsOnScalarField          = errors.New("only table fields may declare columns")
 	errInvalidOptionSourceKind       = errors.New("invalid form field option source kind")
 	errRemoteOptionRequestIncomplete = errors.New("remote option source requires a resource and an action")
+	errCodeSetOptionSourceIncomplete = errors.New("code set option source requires a code set")
+	errInvalidFormDevice             = errors.New("invalid form device")
+	errInvalidDateGranularity        = errors.New("invalid date granularity")
+	errGranularityNotAllowed         = errors.New("granularity is only allowed on date and daterange fields")
+)
+
+// Fixed-row table validation sentinels. Surface wrapped in
+// approval.ErrInvalidFormDesign.
+var (
+	errFixedRowsOnScalarField    = errors.New("only table fields may declare fixed rows")
+	errFixedRowsItemKeyEmpty     = errors.New("fixed rows item key must not be empty")
+	errFixedRowsItemKeyConflict  = errors.New("fixed rows item key must not collide with a table column key")
+	errFixedRowsModeRequired     = errors.New("fixed rows must declare either single or grouped mode")
+	errFixedRowsModeAmbiguous    = errors.New("fixed rows must not declare both single and grouped modes")
+	errFixedRowsGroupKeyEmpty    = errors.New("fixed rows group key must not be empty")
+	errFixedRowsGroupKeyConflict = errors.New("fixed rows group key must not collide with the item key or a table column key")
+	errFixedRowsGroupsRequired   = errors.New("grouped fixed rows must declare at least one group")
+	errFixedRowsGroupValueEmpty  = errors.New("fixed rows group value must not be empty")
+	errFixedRowsDuplicateGroup   = errors.New("fixed rows group values must be unique")
+	errFixedRowsGroupLabelEmpty  = errors.New("fixed rows group label must not be empty")
+	errFixedRowsSourceRequired   = errors.New("fixed rows must declare either static items or an option source")
+	errFixedRowsSourceAmbiguous  = errors.New("fixed rows must not declare both static items and an option source")
+	errFixedRowsInvalidItem      = errors.New("fixed rows static item must have a non-empty value")
+	errFixedRowsDuplicateItem    = errors.New("fixed rows static item values must be unique")
 )
 
 // Field-permission validation sentinels, raised by ValidateFieldPermissions
@@ -115,3 +142,5 @@ var (
 	errCCFieldPermissionNotAllowed = errors.New("cc nodes only support field permissions 'visible' and 'hidden'")
 	errRequiredPermissionAutoPass  = errors.New("a node with a required field permission must not use timeout action 'auto_pass'")
 )
+
+var errUnknownPrincipalField = errors.New("unknown form field in principal selection")

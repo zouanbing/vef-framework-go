@@ -76,7 +76,7 @@ func (s *TerminateInstanceTestSuite) insertInstance(status approval.InstanceStat
 	return inst
 }
 
-func (s *TerminateInstanceTestSuite) insertTask(instanceID, assigneeID string, status approval.TaskStatus) {
+func (s *TerminateInstanceTestSuite) insertTask(instanceID, assigneeID string, status approval.TaskStatus) *approval.Task {
 	task := &approval.Task{
 		TenantID:   "default",
 		InstanceID: instanceID,
@@ -88,11 +88,14 @@ func (s *TerminateInstanceTestSuite) insertTask(instanceID, assigneeID string, s
 	}
 	_, err := s.db.NewInsert().Model(task).Exec(s.ctx)
 	s.Require().NoError(err, "Terminate instance should complete without error")
+
+	return task
 }
 
 func (s *TerminateInstanceTestSuite) TestTerminateSuccess() {
 	inst := s.insertInstance(approval.InstanceRunning)
-	s.insertTask(inst.ID, "approver-1", approval.TaskPending)
+	task := s.insertTask(inst.ID, "approver-1", approval.TaskPending)
+	draft := seedTaskDraft(s.T(), s.ctx, s.db, task)
 	s.insertTask(inst.ID, "approver-2", approval.TaskWaiting)
 
 	operator := approval.UserInfo{ID: "admin-1", Name: "Admin"}
@@ -103,6 +106,7 @@ func (s *TerminateInstanceTestSuite) TestTerminateSuccess() {
 		Caller:     approval.SystemCaller,
 	})
 	s.Require().NoError(err, "Should terminate instance without error")
+	requireNoteStatus(s.T(), s.ctx, s.db, draft, approval.AnnotationDiscarded)
 
 	// Verify instance status
 	var updated approval.Instance
@@ -204,19 +208,17 @@ func (s *TerminateInstanceTestSuite) TestSynchronousProjectionFailureRollsBackFi
 		StatusColumn:     "approval_status",
 		InstanceIDColumn: &instanceIDColumn,
 	}
-	flow := &approval.Flow{BindingMode: approval.BindingBusiness, BusinessBinding: businessBinding}
-	flow.ID = s.fixture.FlowID
 	version := &approval.FlowVersion{BusinessBinding: businessBinding}
 	version.ID = s.fixture.VersionID
 
 	projector := binding.NewProjector(binding.NewIdentityResolver(), binding.NewWriter(), nil)
-	s.Require().NoError(projector.Bind(s.ctx, s.db, flow, version, instance),
+	s.Require().NoError(projector.Bind(s.ctx, s.db, version, instance),
 		"Initial synchronous projection should claim the business row")
 
 	_, err = s.db.NewRaw(`DROP TABLE biz_terminate_projection`).Exec(s.ctx)
 	s.Require().NoError(err, "Test setup should make the final business write fail")
 
-	hooks := engine.NewLifecycleHookRunner(projector, nil)
+	hooks := engine.NewLifecycleHookRunner(projector, nil, nil)
 	handler := command.NewTerminateInstanceHandler(
 		s.db,
 		service.NewTaskService(),

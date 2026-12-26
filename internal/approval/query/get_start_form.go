@@ -2,9 +2,6 @@ package query
 
 import (
 	"context"
-	"fmt"
-
-	"github.com/samber/lo"
 
 	"github.com/coldsmirk/vef-framework-go/approval"
 	"github.com/coldsmirk/vef-framework-go/approval/my"
@@ -12,18 +9,19 @@ import (
 	"github.com/coldsmirk/vef-framework-go/internal/approval/service"
 	"github.com/coldsmirk/vef-framework-go/internal/cqrs"
 	"github.com/coldsmirk/vef-framework-go/orm"
-	"github.com/coldsmirk/vef-framework-go/result"
 )
 
 // GetStartFormQuery loads the published form document of a flow the current
-// user wants to initiate.
+// user wants to initiate. Applicant and Caller are resolved as Start resolves
+// them: the applicant is the identity the initiation gate checks and the
+// snapshot the form returns, and the caller decides the tenant the instance
+// would run in — the one it acts in.
 type GetStartFormQuery struct {
 	cqrs.BaseQuery
 
-	TenantID              string
-	FlowCode              string
-	UserID                string
-	ApplicantDepartmentID *string
+	FlowCode  string
+	Applicant approval.UserInfo
+	Caller    approval.CallerContext
 }
 
 // GetStartFormHandler handles the GetStartFormQuery.
@@ -37,71 +35,42 @@ func NewGetStartFormHandler(db orm.DB, validationSvc *service.ValidationService)
 	return &GetStartFormHandler{db: db, validationSvc: validationSvc}
 }
 
-// Handle mirrors the start-instance gate — active flow, initiation
-// permission, published version — so a successful load implies the caller
-// could start this flow with the returned form.
+// Handle mirrors the start-instance gate — the tenant the instance would run
+// in, the flow a code names there, active flow, initiation permission,
+// published version — so a successful load implies the caller could start
+// this flow with the returned form.
 func (h *GetStartFormHandler) Handle(ctx context.Context, query GetStartFormQuery) (*my.StartForm, error) {
 	db := contextx.DB(ctx, h.db)
 
-	tenantID := lo.CoalesceOrEmpty(query.TenantID, approval.DefaultTenantID)
-
-	var flow approval.Flow
-	if err := db.NewSelect().
-		Model(&flow).
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("tenant_id", tenantID).
-				Equals("code", query.FlowCode)
-		}).
-		Scan(ctx); err != nil {
-		if result.IsRecordNotFound(err) {
-			return nil, approval.ErrFlowNotFound
-		}
-
-		return nil, fmt.Errorf("load flow: %w", err)
+	tenantID, err := query.Caller.ResolveWriteTenant("")
+	if err != nil {
+		return nil, approval.ErrFlowNotFound
 	}
 
-	if !flow.IsActive {
-		return nil, approval.ErrFlowNotActive
+	start, err := h.validationSvc.LoadInitiableFlow(ctx, db, tenantID, query.FlowCode, query.Applicant, "id", "version", "form_schema", "form_fields", "business_kind")
+	if err != nil {
+		return nil, err
 	}
 
-	if !flow.IsAllInitiationAllowed {
-		allowed, err := h.validationSvc.CheckInitiationPermission(ctx, db, &flow, approval.UserInfo{
-			ID:           query.UserID,
-			DepartmentID: query.ApplicantDepartmentID,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("check initiation permission: %w", err)
-		}
+	flow, version := start.Flow, start.Version
 
-		if !allowed {
-			return nil, approval.ErrNotAllowedInitiate
-		}
-	}
-
-	var version approval.FlowVersion
-	if err := db.NewSelect().
-		Model(&version).
-		Select("id", "version", "form_schema").
-		Where(func(cb orm.ConditionBuilder) {
-			cb.Equals("flow_id", flow.ID).
-				Equals("status", approval.VersionPublished)
-		}).
-		Scan(ctx); err != nil {
-		if result.IsRecordNotFound(err) {
-			return nil, approval.ErrNoPublishedVersion
-		}
-
-		return nil, fmt.Errorf("load published version: %w", err)
+	permissions, err := service.LoadStartFieldPermissions(ctx, db, version)
+	if err != nil {
+		return nil, err
 	}
 
 	return &my.StartForm{
-		FlowID:      flow.ID,
-		FlowCode:    flow.Code,
-		FlowName:    flow.Name,
-		FlowIcon:    flow.Icon,
-		Description: flow.Description,
-		VersionID:   version.ID,
-		Version:     version.Version,
-		FormSchema:  version.FormSchema,
+		FlowID:           flow.ID,
+		FlowCode:         flow.Code,
+		FlowName:         flow.Name,
+		FlowIcon:         flow.Icon,
+		Description:      flow.Description,
+		VersionID:        version.ID,
+		Version:          version.Version,
+		FormSchema:       version.FormSchema,
+		FieldPermissions: permissions,
+		BusinessKind:     version.BusinessKind,
+		Applicant:        query.Applicant,
+		InitiationWindow: start.Window,
 	}, nil
 }

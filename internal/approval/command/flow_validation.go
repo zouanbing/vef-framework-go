@@ -8,17 +8,6 @@ import (
 	"github.com/coldsmirk/vef-framework-go/orm"
 )
 
-// validateBindingMode rejects an out-of-enum binding mode at save time. A
-// typo'd mode would silently behave like "standalone" and disable the business
-// write-back.
-func validateBindingMode(mode approval.BindingMode) error {
-	if !mode.IsValid() {
-		return approval.ErrInvalidBindingMode
-	}
-
-	return nil
-}
-
 // validateInitiatorRules enforces that a flow's initiation setting and its
 // initiator rules agree, and that every rule is executable.
 //
